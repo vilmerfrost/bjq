@@ -42,21 +42,23 @@ fn Heap.json_word(mut h: Heap, s: [u8], mut at: u64, last: bool) -> Val fails { 
     let w = s[from..at]
     if at == s.len && !last { at = from; fail ended(from) }
     if w.len == 0 { fail BadJson { at: from, why: unexpected(c) } }
-    if word(w) is .Some(v) { return v }
-    if h.number(w) is .Some(v) { return v }
+    if is_digit(c) || (c == '-' && w.len > 1 && is_digit(w[1])) {
+        if h.number(w) is .Some(v) { return v }
+    } else {
+        if word(w) is .Some(v) { return v }
+        if h.number(w) is .Some(v) { return v }
+    }
     fail BadJson { at: from, why: "Invalid numeric literal" }
 }
 
 fn word(w: [u8]) -> Option<Val> {
-    match std.text.from_utf8_lossy(w) {
-        "true" => .Some(.Bool { b: true }),
-        "false" => .Some(.Bool { b: false }),
-        "null" => .Some(.Null),
-        "nan" | "NaN" | "-nan" | "-NaN" => .Some(.Num { x: std.f64.NAN }),
-        "Infinity" | "infinity" => .Some(.Num { x: std.f64.MAX }),
-        "-Infinity" | "-infinity" => .Some(.Num { x: -std.f64.MAX }),
-        _ => .None,
-    }
+    if std.bytes.eq(w, "true") { return .Some(.Bool { b: true }) }
+    if std.bytes.eq(w, "false") { return .Some(.Bool { b: false }) }
+    if std.bytes.eq(w, "null") { return .Some(.Null) }
+    if std.bytes.eq(w, "nan") || std.bytes.eq(w, "NaN") || std.bytes.eq(w, "-nan") || std.bytes.eq(w, "-NaN") { return .Some(.Num { x: std.f64.NAN }) }
+    if std.bytes.eq(w, "Infinity") || std.bytes.eq(w, "infinity") { return .Some(.Num { x: std.f64.MAX }) }
+    if std.bytes.eq(w, "-Infinity") || std.bytes.eq(w, "-infinity") { return .Some(.Num { x: -std.f64.MAX }) }
+    .None
 }
 
 fn unexpected(c: u8) -> str {
@@ -70,6 +72,12 @@ fn Heap.json_string(mut h: Heap, s: [u8], mut at: u64) -> Val fails { BadJson } 
     loop {
         let e = std.bytes.find_byte2(s, i, s.len, '"', '\\')
         if e >= s.len { h.bytes.truncate(start); fail ended(open) }
+        for k in i..e {
+            if s[k] < 32 {
+                h.bytes.truncate(start)
+                fail BadJson { at: k, why: "Invalid string: control characters from U+0000 through U+001F must be escaped" }
+            }
+        }
         h.bytes.push_bytes(s[i..e])
         i = e + 1
         if s[e] == '"' { break }
@@ -226,6 +234,10 @@ struct Writer { open: Vec<Open> = [], order: Vec<u32> = [] }
 
 pub fn Heap.write_json(h: Heap, v: Val, st: Style, mut out: Vec<u8>) {
     let w = Writer {}
+    h.write_with(v, st, mut w, mut out)
+}
+
+fn Heap.write_with(h: Heap, v: Val, st: Style, mut w: Writer, mut out: Vec<u8>) {
     h.write_start(v, st, mut w, mut out)
     while !w.open.is_empty() {
         let depth = w.open.len()

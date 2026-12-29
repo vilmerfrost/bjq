@@ -1,4 +1,4 @@
-# AGENTS.md: `bjq` v1.0.0
+# AGENTS.md: `bjq` v1.0.1
 
 ## Rule #1: run `blood guide` first
 
@@ -7,9 +7,10 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 
 ## Use it
 
-- `bjq schema FILE` first. It shows the shape of a file of any size in under 150 tokens. Then write the filter.
+- `bjq schema FILE...` combines files and `-` in order. JSON output reports `omitted_keys` beyond 32 fields per object.
 - `bjq -r '.a.b' FILE` works on JSON, JSONL, TOML and YAML alike. The ending of the name decides; `--toml`, `--yaml` and `--json` overrule it.
-- `bjq -i '.a.b = 1' FILE` changes the file. Add `--dry-run` to see the result first. TOML and YAML keep their comments.
+- `bjq -i '.a.b = 1' FILE` changes the file. Add `--dry-run` to see the result or `--diff` for two lines of context. Both prevent writes. TOML and YAML keep their comments.
+- Use `--raw-output0` for NUL-separated output. Explicit halt codes take priority over `-e`.
 - Exit 2 names a wrong flag or file. Exit 3 shows where the filter is wrong, or that a file is off limits; that is final.
   Exit 5 is an error in the data, the filter at run time, or the write.
 
@@ -30,7 +31,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `change.blood` | What differs between two values |
 | `toml_edit.blood`, `yaml_edit.blood` | Those changes applied to the text of a file. Pure |
 | `edit.blood` | `-i`: the folder lock, the temporary file, the rename. The only code that writes |
-| `parity.blood`, `torture.blood` | Recorded output of real jq; the torture suite |
+| `diagnostic.blood`, `preview.blood` | Builtin hints and unified diffs |
+| `parity.blood`, `torture.blood`, `torture_v101.blood` | 373 recorded jq cases and the torture suite |
 
 ## Rules for changes
 
@@ -38,8 +40,11 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
 - **Real jq decides.** The target is jq 1.8.2. A new behavior needs a line in `PARITY` that jq 1.8.2 and 1.7 agree on. Record
   what jq prints, never what you expect. Where bjq differs on purpose, README.md says so.
+  Test host-specific output such as `%Y` directly against local jq.
 - **A value is a handle, not an owner.** A collection moves everything. Whatever has to live across `freeze`, `reset` or a
   collection must be reachable from the roots of the heap: the stack, `waiting` or `kept`.
+- Object indexes belong to one slot block. A fork needs its own index. Keep the 4 MiB collection floor and space to double a live array.
+- Compile environment references into shared frozen constants. Keep dynamic index operands outside the optional access.
 - Nesting must not cost stack. Walk deep values with a list of open work, as `Mover` and `Writer` do.
 - An editor may give up but never guess: `edit.blood` reads each new text again and refuses it when it is not the wanted value.
   `random_edits` in `edit_tests.blood` tries 4,000 random edits for each format. Raise the count after a change there.
@@ -54,8 +59,10 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                        # 0 findings, 32/32
-blood build --release -o ./bjq && ./bjq torture-check --all    # 41/41
+blood check && blood lint && blood test                        # 0 findings, 44/44
+blood build --release -o ./bjq && ./bjq torture-check --all    # 45/45
+# Linux release build for the 4096 KiB streaming check
+blood build --release --opt s --lto full -o ./bjq && ./bjq torture-check --all
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

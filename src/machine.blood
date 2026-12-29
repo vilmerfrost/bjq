@@ -47,7 +47,7 @@ pub struct Machine {
     limit: u64 = COLLECT_AT,
 }
 
-const COLLECT_AT: u64 = 100_663_296
+const COLLECT_AT: u64 = 4_194_304
 
 pub fn Machine.new(move prog: Program) -> Machine { Machine { prog: move prog } }
 
@@ -522,5 +522,7 @@ fn Machine.collect(mut m: Machine, mut h: Heap) fails { Raised } {
     let Mover { to, .. } = move g
     h = move to
     if over { fail h.raise("the text of the values takes over 4 GiB") }
-    m.limit = std.num.max(COLLECT_AT, h.used() * 3)
+    // A compacted array can immediately fork a block twice its size. Leave
+    // space for both blocks and the next updates, or every append collects.
+    m.limit = std.num.max(COLLECT_AT, h.used() * 4)
 }

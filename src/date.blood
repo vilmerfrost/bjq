@@ -126,7 +126,8 @@ fn push_time(mut out: Vec<u8>, t: Time, format: [u8]) {
         let half = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
         let (weekday, month) = (std.num.clamp(t.weekday, 0, 6).to_u64(), std.num.clamp(t.month, 0, 11).to_u64())
         match c {
-            'Y' => push_padded(mut out, t.year, 1, '0'),
+            // jq delegates %Y to the host. Darwin pads short years, glibc does not.
+            'Y' => push_padded(mut out, t.year, if std.os.target() is .MacOs { 4 } else { 1 }, '0'),
             'C' => push_padded(mut out, div_floor(t.year, 100), 2, '0'),
             'y' => push_padded(mut out, t.year - div_floor(t.year, 100) * 100, 2, '0'),
             'm' => push_padded(mut out, t.month + 1, 2, '0'),

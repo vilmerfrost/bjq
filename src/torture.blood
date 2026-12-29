@@ -138,7 +138,7 @@ fn stream(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoE
     c.gives(["-s", "map(select(.ok)) | length", "big.jsonl"], "", "5000\n")?
 }
 
-/// Twenty times the lines must not take more memory.
+/// Two hundred times as many records must still fit in the same streaming budget.
 fn flat_memory(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let text = ""
     for _ in 0..20 { text.push(lines_10k(0, 10_000)) }
@@ -155,7 +155,12 @@ fn flat_memory(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sy
     let small = ((std.json.Value.parse(rows[0]) ?? .Null).get("rss_kb") ?? .Null).as_u64() ?? 0
     let large = ((std.json.Value.parse(rows[1]) ?? .Null).get("rss_kb") ?? .Null).as_u64() ?? 0
     c.expect(small > 0 && large < small + 1024 && large < 4096, "1,000 lines took $small KiB and 200,000 lines $large KiB")
-    c.note = "200,000 lines in $large KiB"
+    let script = "\"$$0\" -n 'reduce inputs as $$row (0; . + $$row.n.x)' large.jsonl; true"
+    let total = c.command(["/bin/sh", "-c", script, c.exe.clone()], "", ["BLOODTOOLS_TELEMETRY_FILE=${c.dir}/reduce.log"])?
+    let row = std.json.Value.parse(c.see("reduce.log")?) ?? .Null
+    let peak = (row.get("rss_kb") ?? .Null).as_u64() ?? 0
+    c.expect(total.out == "900000\n" && peak > 0 && peak < 24_576, "reduce inputs gave ${total.out} in $peak KiB")
+    c.note = "200,000 lines in $large KiB, reduce inputs in $peak KiB"
 }
 
 fn slow_writer(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -431,7 +436,7 @@ fn edit_yaml_text(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std
 fn edit_yaml_more(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("ci.yml", WORKFLOW)?
     // Another part of the file uses the value through an alias, so it cannot change alone.
-    c.refuses(5, "stays as it is", ["-i", ".vars.DEBUG = \"true\"", "ci.yml"])?
+    c.refuses(5, "First difference at .jobs.lint.vars.DEBUG", ["-i", ".vars.DEBUG = \"true\"", "ci.yml"])?
     c.refuses(5, "stays as it is", ["-i", "del(.jobs.lint.vars.PY)", "ci.yml"])?
     c.refuses(5, "2 results for 1 documents", ["-i", "., .", "ci.yml"])?
     c.same("ci.yml", WORKFLOW)?
@@ -538,7 +543,7 @@ fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     c.gives(["-n", "-1"], "", "-1\n")?
     let help = c.bjq(["--help"], "")?
     c.expect(help.code == 0 && help.out == HELP, "the help")
-    for flag in ["--raw-output", "--compact-output", "--exit-status", "--null-input", "--slurp", "--sort-keys", "--arg ", "--argjson", "--from-file", "--tab", "--in-place", "--dry-run", "--max-depth"] { c.expect(help.out.contains(flag), "the help does not name $flag") }
+    for flag in ["--raw-output0", "--diff", "--raw-output", "--compact-output", "--exit-status", "--null-input", "--slurp", "--sort-keys", "--arg ", "--argjson", "--from-file", "--tab", "--in-place", "--dry-run", "--max-depth"] { c.expect(help.out.contains(flag), "the help does not name $flag") }
     c.gives(["--version"], "", "bjq-$VERSION\n")?
 }
 
@@ -663,7 +668,10 @@ const CHECKS: [str; 38] = [
     "readers and writers at once", "symbolic links", "secrets", "usage errors", "messages and exit status", "schema of JSON and JSONL", "schema of TOML and YAML", "schema of large files",
 ]
 
-const MORE: [str; 3] = ["telemetry on and off", "closed pipe", "long runs over one input"]
+const MORE: [str; 7] = [
+    "telemetry on and off", "closed pipe", "long runs over one input", "mixed files, raw NUL and frozen environment",
+    "diagnostics and dates", "diff previews leave files intact", "bounded schema across shards",
+]
 
 const GROUPS: [str; 12] = ["real", "flags", "values", "core", "control", "text", "regex", "numbers", "lists", "paths", "updates", "dates"]
 
@@ -675,7 +683,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { 
         22 => edit_json(mut c)?, 23 => edit_modes(mut c)?, 24 => edit_dry(mut c)?, 25 => edit_refusals(mut c)?, 26 => edit_lines(mut c)?,
         27 => edit_toml_text(mut c)?, 28 => edit_yaml_text(mut c)?, 29 => edit_yaml_more(mut c)?, 30 => writers(mut c)?, 31 => links(mut c)?,
         32 => secrets(mut c)?, 33 => usage_errors(mut c)?, 34 => messages(mut c)?, 35 => schema_json(mut c)?, 36 => schema_other(mut c)?,
-        37 => schema_large(mut c)?, 38 => telemetry(mut c)?, 39 => closed_pipe(mut c)?, _ => long_runs(mut c)?,
+        37 => schema_large(mut c)?, 38 => telemetry(mut c)?, 39 => closed_pipe(mut c)?, 40 => long_runs(mut c)?,
+        41 => mixed_inputs(mut c)?, 42 => diagnostics(mut c)?, 43 => previews(mut c)?, _ => shards(mut c)?,
     }
 }
 

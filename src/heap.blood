@@ -226,8 +226,8 @@ fn Heap.roomy(mut h: Heap, n: Node, width: u32) -> Node {
         h.pad_slots((more * width).to_u64())
         return Node { cap: n.cap + more, ..n }
     }
-    let own = h.fork(n, n.len + more, width)
-    Node { tab: n.tab, tabcap: n.tabcap, ..own }
+    // A fork owns distinct slots. Its index must be rebuilt from those slots alone.
+    h.fork(n, n.len + more, width)
 }
 
 /// A version of `id` with one more element, still to be written, and the slot where it starts.
@@ -364,7 +364,7 @@ fn Heap.search(h: Heap, n: Node, key: [u8]) -> u32 {
         let e = h.tabs[(n.tab + at).to_u64()]
         if e == 0 { return NONE }
         // The table may know later entries than this version has.
-        if std.bytes.eq(h.text(h.slots[(n.off + (e - 1) * 2).to_u64()]), key) { return if e <= n.len { e - 1 } else { NONE } }
+        if e <= n.len && std.bytes.eq(h.text(h.slots[(n.off + (e - 1) * 2).to_u64()]), key) { return e - 1 }
         at = (at + 1) & (n.tabcap - 1)
     }
 }

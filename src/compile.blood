@@ -5,7 +5,7 @@ namespace bjq
 
 /// What the host has to do for a filter.
 @derive(Copy, Eq)
-pub enum Need { Input, Inputs, Debug, Stderr, Now, FileName, LineNumber, Env, Halt, HaltError }
+pub enum Need { Input, Inputs, Debug, Stderr, Now, FileName, LineNumber, Halt, HaltError }
 
 @derive(Copy)
 pub enum Code {
@@ -43,7 +43,7 @@ pub struct Func { entry: u32, vars: u32 = 0 }
 @derive(Copy)
 pub enum Arg { New { f: u32, up: u32 }, Pass { up: u32, at: u32 } }
 
-pub struct Program { code: Vec<Code> = [], funcs: Vec<Func> = [], args: Vec<Arg> = [] }
+pub struct Program { code: Vec<Code> = [], funcs: Vec<Func> = [], args: Vec<Arg> = [], env_sites: Vec<u32> = [] }
 
 @derive(Copy)
 enum Kind { Var, Param, Func, Label, Global { v: Val } }
@@ -113,25 +113,40 @@ fn Compiler.constant(c: Compiler, n: u32) -> Option<Val> {
     match c.tree.nodes[n.to_u64()] { .Const { v } => .Some(v), _ => .None }
 }
 
-fn Compiler.expr(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
-    match c.tree.nodes[n.to_u64()] {
-        .Same => (),
-        .Recurse => c.call_named("recurse", [], mut h)?,
-        .Const { v } => { let _ = c.emit(.Const { v }) },
+/// Only the access itself is optional. Its operands still run on the original input.
+fn Compiler.access(mut c: Compiler, step: Ast, optional: bool, mut h: Heap) fails { BadFilter } {
+    let op: Code = match step {
         .Index { of, key } => {
-            if c.constant(key) is .Some(k) { c.expr(of, mut h)?; let _ = c.emit(.Field { key: k }); return }
-            c.under(key, mut h)?
-            c.expr(of, mut h)?
-            let _ = c.emit(.Index)
+            if c.constant(key) is .Some(k) { c.expr(of, mut h)?; Code.Field { key: k } }
+            else { c.under(key, mut h)?; c.expr(of, mut h)?; Code.Index }
         },
         .Slice { of, from, to } => {
             c.under(from, mut h)?
             c.under(to, mut h)?
             let _ = c.emit(.SliceKey)
             c.expr(of, mut h)?
-            let _ = c.emit(.Index)
+            Code.Index
         },
-        .Each { of } => { c.expr(of, mut h)?; let _ = c.emit(.Each) },
+        .Each { of } => { c.expr(of, mut h)?; Code.Each },
+        _ => fail unknown("invalid access step"),
+    }
+    if !optional { let _ = c.emit(op); return }
+    let start = c.emit(.Try { to: 0 })
+    let _ = c.emit(op)
+    let _ = c.emit(.TryEnd)
+    let done = c.emit(.Jump { to: 0 })
+    c.land(start)
+    let _ = c.emit(.Back)
+    c.land(done)
+}
+
+fn Compiler.expr(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
+    match c.tree.nodes[n.to_u64()] {
+        .Same => (),
+        .Recurse => c.call_named("recurse", [], mut h)?,
+        .Const { v } => { let _ = c.emit(.Const { v }) },
+        .Index { .. } | .Slice { .. } | .Each { .. } => c.access(c.tree.nodes[n.to_u64()], false, mut h)?,
+        .Optional { step } => c.access(c.tree.nodes[step.to_u64()], true, mut h)?,
         .Try { body, handler } => {
             let start = c.emit(.Try { to: 0 })
             c.expr(body, mut h)?
@@ -223,7 +238,7 @@ fn Compiler.expr(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
             c.expr(no, mut h)?
             c.land(done)
         },
-        .Var { name } => c.variable(name)?,
+        .Var { name, at } => c.variable(name, at)?,
         .Label { name, body } => {
             let at = c.slot()
             let _ = c.emit(.Label { at })
@@ -231,11 +246,11 @@ fn Compiler.expr(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
             c.expr(body, mut h)?
             c.forget(1)
         },
-        .Break { name } => {
-            let .Some(k) = c.lookup(name, NONE) else { fail unknown("the label $$${c.tree.names[name.to_u64()]} is not defined") }
+        .Break { name, at } => {
+            let .Some(k) = c.lookup(name, NONE) else { fail BadFilter { at, why: "the label $$${c.tree.names[name.to_u64()]} is not defined" } }
             let _ = c.emit(.Break { up: c.level - k.level, at: k.at })
         },
-        .Call { name, off, n: count } => c.call(name, off, count, mut h)?,
+        .Call { name, at, off, n: count } => c.call(name, off, count, at, mut h)?,
         _ => c.binding(n, mut h)?,
     }
 }
@@ -405,7 +420,7 @@ fn Compiler.update(mut c: Compiler, a: u32, b: u32, op: Option<Op>, mut h: Heap)
     c.aside(b, mut h)?
     let _ = c.emit(.Store { at })
     c.known.push(Known { kind: .Var, name, at, level: c.level })
-    let (same, value) = (c.tree.add(.Same), c.tree.add(.Var { name }))
+    let (same, value) = (c.tree.add(.Same), c.tree.add(.Var { name, at: std.u64.MAX }))
     let step = c.tree.add(match op { .Some(o) => .Math { op: o, a: same, b: value }, .None => .Alt { a: same, b: value } })
     c.call_named("_modify", [a, step], mut h)?
     c.forget(1)
@@ -424,14 +439,20 @@ fn Compiler.lookup(c: Compiler, name: u32, arity: u32) -> Option<Known> {
     .None
 }
 
-fn Compiler.variable(mut c: Compiler, name: u32) fails { BadFilter } {
+/// The host fills these constant slots once before freezing the program.
+fn Compiler.environment(mut c: Compiler) {
+    let site = c.emit(.Const { v: .Null })
+    c.prog.env_sites.push(site)
+}
+
+fn Compiler.variable(mut c: Compiler, name: u32, at: u64) fails { BadFilter } {
     if c.lookup(name, NONE) is .Some(k) {
         let _ = c.emit(match k.kind { .Global { v } => .Const { v }, _ => .Load { up: c.level - k.level, at: k.at } })
         return
     }
     let w = c.tree.names[name.to_u64()].clone()
-    if w == "ENV" { let _ = c.emit(.Ask { what: .Env }); return }
-    fail unknown("$$$w is not defined")
+    if w == "ENV" { c.environment(); return }
+    fail BadFilter { at, why: "$$$w is not defined" }
 }
 
 /// Compiles a function apart from the code around it.
@@ -464,7 +485,7 @@ fn Compiler.define(mut c: Compiler, name: u32, params: Vec<u32>, body: u32, mut 
 fn Compiler.arguments(mut c: Compiler, args: [u32], mut h: Heap) -> u32 fails { BadFilter } {
     let ready: Vec<Arg> = []
     for a in args {
-        if c.tree.nodes[a.to_u64()] is .Call { name, off: _, n } {
+        if c.tree.nodes[a.to_u64()] is .Call { name, n, .. } {
             if n == 0 {
                 if c.lookup(name, 0) is .Some(k) {
                     let up = c.level - k.level
@@ -481,7 +502,7 @@ fn Compiler.arguments(mut c: Compiler, args: [u32], mut h: Heap) -> u32 fails { 
     off
 }
 
-fn Compiler.call(mut c: Compiler, name: u32, off: u32, n: u32, mut h: Heap) fails { BadFilter } {
+fn Compiler.call(mut c: Compiler, name: u32, off: u32, n: u32, pos: u64, mut h: Heap) fails { BadFilter } {
     let args = c.tree.kids.view_of()[off.to_u64()..(off + n).to_u64()].to_vec()
     if c.lookup(name, n) is .Some(k) {
         let up = c.level - k.level
@@ -491,11 +512,11 @@ fn Compiler.call(mut c: Compiler, name: u32, off: u32, n: u32, mut h: Heap) fail
         return
     }
     let w = c.tree.names[name.to_u64()].clone()
-    c.call_named(w, args, mut h)?
+    c.call_named(w, args, mut h, pos)?
 }
 
 /// A function that comes with the language.
-fn Compiler.call_named(mut c: Compiler, w: str, args: [u32], mut h: Heap) fails { BadFilter } {
+fn Compiler.call_named(mut c: Compiler, w: str, args: [u32], mut h: Heap, pos: u64 = std.u64.MAX) fails { BadFilter } {
     if c.special(w, args, mut h)? { return }
     let n = args.len.to_u32()
     if native_named(w, n) is .Some(f) {
@@ -504,17 +525,17 @@ fn Compiler.call_named(mut c: Compiler, w: str, args: [u32], mut h: Heap) fails 
         let _ = c.emit(.Native { f, n })
         return
     }
-    let f = c.library(w, n, mut h)?
+    let f = c.library(w, n, pos, mut h)?
     let off = c.arguments(args, mut h)?
     // It needs nothing from the frames around it, so any frame will do.
     let _ = c.emit(.Call { f, up: 0, off, n })
 }
 
 /// Compiles a definition of the prelude the first time it is used.
-fn Compiler.library(mut c: Compiler, w: str, n: u32, mut h: Heap) -> u32 fails { BadFilter } {
+fn Compiler.library(mut c: Compiler, w: str, n: u32, pos: u64, mut h: Heap) -> u32 fails { BadFilter } {
     let id = "$w/$n"
     if c.lib.lookup(id) is .Some(f) { return f }
-    let .Some(text) = prelude(id) else { fail unknown("$id is not defined") }
+    let .Some(text) = prelude(id) else { fail BadFilter { at: pos, why: missing_call(w, n) } }
     let root = try { parse_filter(text, mut c.tree, mut h)? } catch { BadFilter { at, why } => fail unknown("prelude $id at $at: $why") }
     let .Def { name, off, n: count, body, .. } = c.tree.nodes[root.to_u64()] else { fail unknown("prelude $id") }
     let params = c.tree.kids.view_of()[off.to_u64()..(off + count).to_u64()].to_vec()
@@ -532,6 +553,7 @@ fn Compiler.library(mut c: Compiler, w: str, n: u32, mut h: Heap) -> u32 fails {
 /// Functions that are plain code at the place of the call.
 fn Compiler.special(mut c: Compiler, w: str, args: [u32], mut h: Heap) -> bool fails { BadFilter } {
     if args.len == 0 {
+        if w == "env" { c.environment(); return true }
         let op: Code = match w {
             "empty" => .Back,
             "input" => .Ask { what: .Input },
@@ -539,7 +561,6 @@ fn Compiler.special(mut c: Compiler, w: str, args: [u32], mut h: Heap) -> bool f
             "debug" => .Ask { what: .Debug },
             "stderr" => .Ask { what: .Stderr },
             "now" => .Ask { what: .Now },
-            "env" => .Ask { what: .Env },
             "input_filename" => .Ask { what: .FileName },
             "input_line_number" => .Ask { what: .LineNumber },
             "halt" => .Ask { what: .Halt },

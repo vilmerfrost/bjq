@@ -1,0 +1,68 @@
+namespace bjq
+
+fn mixed_inputs(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("first.json", "1\n")?
+    c.put("last.json", "3\n")?
+    let args: Vec<str> = ["-c", "[input_filename,.]", "first.json", "-", "last.json", "-"]
+    let r = c.bjq(args, "2\n")?
+    c.expect(r.code == 0 && r.out == "[\"first.json\",1]\n[\"<stdin>\",2]\n[\"last.json\",3]\n", "mixed input: ${r.out}${r.err}")
+    if !c.jq.is_empty() {
+        let argv: Vec<str> = [c.jq.clone()]
+        for a in args { argv.push(a.clone()) }
+        let stock = c.command(argv, "2\n", [])?
+        c.expect(stock.out == r.out && stock.code == r.code && stock.err == r.err, "jq and bjq disagree on stdin")
+    }
+    c.gives(["-Rs", ".", "first.json", "-", "last.json"], "2\n", "\"1\\n2\\n3\\n\"\n")?
+    c.gives(["-n", "-j", "--raw-output0", "\"é\",false"], "", "é\u{0}false\u{0}")?
+    c.refuses(5, "containing NUL", ["-n", "--raw-output0", "\"a\\u0000b\""])?
+    c.put("rows.jsonl", lines_10k(0, 10_000))?
+    c.gives(["-c", "select($$ENV.TORTURE == env.TORTURE and .id == 77) | .name", "rows.jsonl"], "", "\"user 77\"\n")?
+    c.gives(["-n", "reduce inputs as $$r (0; . + (env.TORTURE == \"yes\" | if . then 1 else 0 end))", "rows.jsonl"], "", "10000\n")?
+    c.gives(["-cS", "select(.id == 42) | {b:.ok,a:.name}", "rows.jsonl"], "", "{\"a\":\"user 42\",\"b\":true}\n")?
+    c.gives(["-c", "select(.name|test(\"^user 77$$\"))|.id", "rows.jsonl"], "", "77\n")?
+}
+
+fn diagnostics(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.refuses(3, "Did you mean map_values/1? at line 2, column 3\n      map_value(.)\n      ^", ["-n", ". |\n  map_value(.)"])?
+    c.refuses(3, "split/1, split/2", ["-n", "split"])?
+    c.refuses(3, "line 2, column 3\n      $$missing\n      ^", ["-n", ". |\n  $$missing"])?
+    for example in ["--from-file=SECRET", "--indent=SECRET", "schema --max-depth=SECRET"] {
+        let result = c.bjq(example.split(" "), "")?
+        c.expect(result.code == 2 && result.err.contains("space") && !result.err.contains("SECRET"), "wrong attached flag diagnostic")
+    }
+    // Even the same jq release uses the host's year format.
+    let f = "[99,0,1,0,0,0,0,0] | strftime(\"%Y\")"
+    let year = if std.os.target() is .MacOs { "0099\n" } else { "99\n" }
+    c.gives(["-nr", f.clone()], "", year)?
+    if c.jq != "" {
+        let stock = c.command([c.jq.clone(), "-nr", f.clone()], "", [])?
+        c.expect(stock.code == 0 && stock.out == year, "unexpected jq year")
+    }
+}
+
+fn previews(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (name, before, after) in [("a.toml", "a = 1", "a = 2"), ("b.yml", "a: 1", "a: 2"), ("c.json", "{\"a\":1}", "{\"a\":2}")] {
+        c.put(name, "$before\n")?
+        let patch = "--- a/$name\n+++ b/$name\n@@ -1 +1 @@\n-$before\n+$after\n"
+        c.gives(["-i", "--diff", ".a = 2", name.clone()], "", patch)?
+        c.gives(["--dry-run", "--diff", ".a = 2", name.clone()], "", patch)?
+        c.gives(["--diff", ".", name.clone()], "", "")?
+        c.same(name, "$before\n")?
+    }
+    c.put("alias.yml", "one: &item\n  x: 1\ntwo: *item\n")?
+    c.refuses(5, "First difference at .two.x", ["--diff", ".one.x = 2", "alias.yml"])?
+    c.same("alias.yml", "one: &item\n  x: 1\ntwo: *item\n")?
+}
+
+fn shards(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("one.json", "{\"id\":1,\"a\":true}\n")?
+    c.put("two.toml", "id = 3\n")?
+    c.shape(["one.json", "-", "two.toml"], "{\"id\":2}\n", "{id: int, a?: bool} (values=3)")?
+    let wide = "{\"a\":true"
+    for i in 1..1000u64 { wide.push(",\"n$i\":$i") }
+    wide.push("}\n")
+    c.put("wide.json", wide)?
+    let result = c.bjq(["schema", "--json", "wide.json", "wide.json"], "")?
+    c.expect(result.code == 0 && result.out.len() < 1500, "wide schema output")
+    c.gives(["-c", "[.values,.schema.keys,.schema.omitted_keys,(.schema.fields|length)]"], result.out, "[2,1000,968,32]\n")?
+}

@@ -75,7 +75,10 @@ fn Heap.encode(mut h: Heap, f: Fmt, s: Val, t: [u8], mut out: Vec<u8>) fails { R
         .Base64 => out.push_bytes(std.enc.base64_str(t, .Standard)),
         .Base64d => {
             let data: Vec<u8> = []
-            for c in t { if c != '=' { data.push(c) } }
+            for c in t {
+                if c == '=' { break }
+                data.push(c)
+            }
             if data.len() % 4 == 1 { fail h.kind_error(s, "is not valid base64 data") }
             while data.len() % 4 != 0 { data.push('=') }
             out = std.enc.base64_decode_vec_with(data, .Standard, .Lenient) ?? fail h.kind_error(s, "is not valid base64 data")
@@ -100,6 +103,6 @@ fn push_csv(mut out: Vec<u8>, s: [u8]) {
 
 fn push_tsv(mut out: Vec<u8>, s: [u8]) {
     for c in s {
-        match c { '\t' => out.push_bytes("\\t"), '\n' => out.push_bytes("\\n"), '\r' => out.push_bytes("\\r"), '\\' => out.push_bytes("\\\\"), _ => out.push(c) }
+        match c { 0u8 => out.push_bytes("\\0"), '\t' => out.push_bytes("\\t"), '\n' => out.push_bytes("\\n"), '\r' => out.push_bytes("\\r"), '\\' => out.push_bytes("\\\\"), _ => out.push(c) }
     }
 }

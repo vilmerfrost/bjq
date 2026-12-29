@@ -19,7 +19,7 @@ test "command line: commands" {
     assert parse_args(["--dry-run", ".", "f"])?.command == Command.Edit
     let s = parse_args(["schema", "f", "--max-depth", "2", "--json"])?
     assert s.command == Command.Schema && s.max_depth == 2 && s.json && s.syntax == Syntax.Auto
-    assert parse_args(["schema", "-"])?.files.is_empty()
+    assert parse_args(["schema", "-"])?.files.len() == 1
     assert parse_args(["torture-check", "--all"])?.command == Command.Torture
     assert parse_args([".", "-h"])?.command == Command.Help && parse_args(["-V"])?.command == Command.Version
     assert parse_args(["--json", "."])?.syntax == Syntax.Json
@@ -30,7 +30,7 @@ test "command line: refusals name the flag" {
         let why = refusal(args.split(" "))
         assert why.contains(name) && !why.contains("SECRET")
     }
-    for (args, want) in [("--nope", "unknown flag --nope"), ("-rZ .", "unknown flag -Z in -rZ"), ("-Z", "unknown flag -Z"), ("schema -r f", "unknown flag --raw-output for bjq schema"), ("--max-depth 2 .", "unknown flag --max-depth"), ("--indent 8", "--indent needs a number from 0 to 7, not 8"), ("-i . -s f", "--slurp does not go with --in-place"), ("-i .", "--in-place and --dry-run need a file to edit"), ("schema a b", "schema needs one file, or - for standard input"), ("--toml --yaml", "only one of --json, --toml and --yaml can be used"), ("-R --toml", "--raw-input reads plain text, so it does not go with --json, --toml or --yaml")] {
+    for (args, want) in [("--nope", "unknown flag --nope"), ("-rZ .", "unknown flag -Z in -rZ"), ("-Z", "unknown flag -Z"), ("schema -r f", "unknown flag --raw-output for bjq schema"), ("--max-depth 2 .", "unknown flag --max-depth"), ("--indent 8", "--indent needs a number from 0 to 7, not 8"), ("-i . -s f", "--slurp does not go with --in-place"), ("-i .", "--in-place and --dry-run need a file to edit"), ("--toml --yaml", "only one of --json, --toml and --yaml can be used"), ("-R --toml", "--raw-input reads plain text, so it does not go with --json, --toml or --yaml")] {
         let list: Vec<str> = []
         for w in args.split(" ") { list.push(w.clone()) }
         assert refusal(list) == want
@@ -83,7 +83,7 @@ test "TOML and YAML become the values of JSON" {
 }
 
 test "input: values cross the edges of the buffer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let text = ""
         for i in 0..3000u64 { text.push("{\"i\": $i, \"s\": \"é\"}\n\n") }
         let h = Heap.new()

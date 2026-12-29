@@ -6,28 +6,115 @@ namespace bjq
 /// Compiled patterns of the running filter.
 pub struct Patterns { known: Vec<Pattern> = [] }
 
-struct Pattern { source: str, flags: str, matcher: regex.PcreMatcher }
+struct Pattern {
+    source: str, flags: str, matcher: regex.PcreMatcher, scratch: regex.PcreScratch,
+    longest: Option<Longest> = .None,
+}
+
+struct Longest { matcher: regex.Matcher, scratch: regex.Scratch }
+
+/// jq's l flag picks the longest match anywhere, keeping the earliest tie. Find the
+/// longest span at each possible start, then recover captures for the winning span.
+fn Longest.search(mut m: Longest, hay: [u8], from: u64) -> Option<Vec<Option<regex.Span>>> {
+    let next = from
+    let best: Option<regex.Span> = .None
+    let size: u64 = 0
+    while next <= hay.len {
+        let .Some(hit) = m.matcher.find_bytes_at_scratch(hay, next, mut m.scratch) else { break }
+        if best.is_none() || hit.hi - hit.lo > size {
+            best = .Some(hit)
+            size = hit.hi - hit.lo
+        }
+        if hay.len - hit.lo <= size { break }
+        next = hit.lo + scalar_at(hay, hit.lo).1
+    }
+    let span = best ?? return .None
+    let caps = m.matcher.captures_bytes_span_scratch(hay, span, mut m.scratch) ?? return .None
+    let groups: Vec<Option<regex.Span>> = []
+    for i in 0..caps.len() { groups.push(caps.get(i)) }
+    .Some(groups)
+}
+
+/// Lookaround and backreferences need PCRE. For each possible end, an
+/// assertion keeps the rest of the input visible to anchors and lookaround.
+/// The first match at that end is its longest. Stop once none can improve.
+fn Pattern.longest_pcre(mut p: Pattern, hay: [u8], from: u64) -> Option<Vec<Option<regex.Span>>> fails { regex.MatchLimitExceeded, regex.Refused } {
+    let best = p.matcher.try_captures_at_scratch(hay, from, mut p.scratch)? ?? return .None
+    let first = best[0] ?? return .None
+    let size = first.hi - first.lo
+    let earliest = first.lo
+    let end = hay.len
+    let tail: u64 = 0
+    let opts = regex.PcreOptions { case_insensitive: p.flags.contains("i"), dot_all: p.flags.contains("m") || p.flags.contains("p") }
+    let body = if p.flags.contains("x") { "(?x)${p.source}\n" } else { p.source.clone() }
+    while end > first.lo && (end - first.lo > size || (end - first.lo == size && earliest > first.lo)) {
+        let re = regex.compile_pcre_with("(?:$body)(?=(?s:.{$tail})\\z)", opts)?
+        if re.try_captures_at(hay, from)? is .Some(groups) {
+            if groups[0] is .Some(span) {
+                if span.hi - span.lo > size || (span.hi - span.lo == size && span.lo < earliest) {
+                    size = span.hi - span.lo
+                    earliest = span.lo
+                    best = move groups
+                }
+            }
+        }
+        end -= 1
+        while end > first.lo && (hay[end] & 192) == 128 { end -= 1 }
+        tail += 1
+    }
+    .Some(best)
+}
+
+fn Pattern.test_text(mut p: Pattern, hay: [u8]) -> bool fails { regex.MatchLimitExceeded } {
+    p.matcher.try_find_at_scratch(hay, 0, mut p.scratch)?.is_some()
+}
+
+fn Pattern.search(mut p: Pattern, hay: [u8], from: u64) -> Option<Vec<Option<regex.Span>>> fails { regex.MatchLimitExceeded, regex.Refused } {
+    if std.mem.take(mut p.longest) is .Some(m) {
+        let found = m.search(hay, from)
+        p.longest = .Some(move m)
+        return found
+    }
+    if p.flags.contains("l") { return p.longest_pcre(hay, from)? }
+    p.matcher.try_captures_at_scratch(hay, from, mut p.scratch)?
+}
 
 /// More patterns than this come from data, so old ones are dropped.
 const KEEP: u64 = 64
 
-fn Patterns.get(mut p: Patterns, source: str, flags: str, mut h: Heap) -> u64 fails { Raised } {
-    for i in 0..p.known.len() { if p.known[i].source == source && p.known[i].flags == flags { return i } }
+fn Patterns.get(mut p: Patterns, re: Val, mode: Val, mut h: Heap) -> u64 fails { Raised } {
+    for i in 0..p.known.len() {
+        if std.bytes.eq(p.known[i].source, h.text(re)) && std.bytes.eq(p.known[i].flags, h.text(mode)) { return i }
+    }
+    let (source, flags) = (h.as_text(re), h.as_text(mode))
     let opts = regex.PcreOptions {}
     let extended = false
     for c in flags.chars() {
         match c {
-            'g' | 'n' | 's' => (),
+            'l' | 'g' | 'n' | 's' => (),
             'i' => opts.case_insensitive = true,
             'x' => extended = true,
-            'p' => opts.dot_all = true,
+            'm' | 'p' => opts.dot_all = true,
             _ => { let t = "$flags is not a valid modifier string"; fail h.raise(t) },
         }
     }
     let text = if extended { "(?x)$source" } else { source.clone() }
     let matcher = try { regex.compile_pcre_with(text, opts)? } catch { regex.Refused { why, .. } => { let t = "$source is not a valid regex: $why"; fail h.raise(t) } }
+    let scratch = matcher.scratch()
+    let longest: Option<Longest> = .None
+    if flags.contains("l") {
+        let expr = text.clone()
+        if opts.case_insensitive { expr = "(?i)$expr" }
+        if opts.dot_all { expr = "(?s)$expr" }
+        // The linear matcher gives exact longest spans for regular patterns.
+        // PCRE-only constructs take the assertion path above.
+        if (try regex.Matcher.compile(expr, regex.CompileOptions { longest: true, budget: .Runtime })) is .Ok(m) {
+            let work = m.scratch()
+            longest = .Some(Longest { matcher: move m, scratch: move work })
+        }
+    }
     if p.known.len() >= KEEP { p.known.clear() }
-    p.known.push(Pattern { source: source.clone(), flags: flags.clone(), matcher: move matcher })
+    p.known.push(Pattern { source, flags, matcher: move matcher, scratch: move scratch, longest: move longest })
     p.known.len() - 1
 }
 
@@ -46,29 +133,34 @@ pub fn Heap.find_matches(mut h: Heap, mut p: Patterns, v: Val, re: Val, mode: Va
     if !(v is .Str { .. }) { fail h.kind_error(v, "cannot be matched, as it is not a string") }
     if !(source is .Str { .. }) { fail h.kind_error(source, "is not a string") }
     if !(flags is .Str { .. } | .Null) { fail h.kind_error(flags, "is not a string") }
-    let marks = h.as_text(flags)
-    let (all, no_empty) = (marks.contains("g"), marks.contains("n"))
-    let at = p.get(h.as_text(source), marks, mut h)?
-    let hay = h.text(v).to_vec()
+    let at = p.get(source, flags, mut h)?
+    let all = p.known[at].flags.contains("g")
+    let no_empty = p.known[at].flags.contains("n")
+    if only_test && !no_empty {
+        let found = try { p.known[at].test_text(h.text(v))? } catch {
+            regex.MatchLimitExceeded {} => fail h.raise("the regex needs too many steps for this text"),
+        }
+        return .Bool { b: found }
+    }
     let out: Vec<Val> = []
     let names: Vec<Val> = []
     // Byte offsets become character offsets on the way.
     let place = Place {}
     let from: u64 = 0
-    let scratch = p.known[at].matcher.scratch()
     loop {
-        let found = try { p.known[at].matcher.try_captures_at_scratch(hay, from, mut scratch)? } catch {
+        let found = try { p.known[at].search(h.text(v), from)? } catch {
             regex.MatchLimitExceeded {} => fail h.raise("the regex needs too many steps for this text"),
+            regex.Refused { why, .. } => fail h.raise("cannot use longest matching: $why"),
         }
         let .Some(groups) = found else { break }
         let whole = groups[0] ?? break
         if !(no_empty && whole.hi == whole.lo) {
             if only_test { return .Bool { b: true } }
             if names.is_empty() { for name in p.known[at].matcher.capture_names() { names.push(if name == "" { .Null } else { h.str(name) }) }; names.push(.Null) }
-            out.push(h.match_object(v, hay, groups, names, mut place))
+            out.push(h.match_object(v, groups, names, mut place))
         }
         if !all { break }
-        from = if whole.hi > whole.lo { whole.hi } else if whole.hi < hay.len() { whole.hi + scalar_at(hay, whole.hi).1 } else { break }
+        from = if whole.hi > whole.lo { whole.hi } else if whole.hi < h.text(v).len { whole.hi + scalar_at(h.text(v), whole.hi).1 } else { break }
     }
     if only_test { .Bool { b: false } } else { h.array(out) }
 }
@@ -84,19 +176,19 @@ fn Place.move_to(mut p: Place, hay: [u8], byte: u64) -> f64 {
     p.char.to_f64()
 }
 
-fn Heap.match_object(mut h: Heap, v: Val, hay: [u8], groups: Vec<Option<regex.Span>>, names: Vec<Val>, mut place: Place) -> Val {
+fn Heap.match_object(mut h: Heap, v: Val, groups: Vec<Option<regex.Span>>, names: Vec<Val>, mut place: Place) -> Val {
     let .Str { at, .. } = v else { return .Null }
     let words: Vec<Val> = []
     for w in ["offset", "length", "string", "captures", "name"] { words.push(h.str(w)) }
     let whole = groups[0] ?? regex.Span { lo: 0, hi: 0 }
-    let offset = place.move_to(hay, whole.lo)
+    let offset = place.move_to(h.text(v), whole.lo)
     let captures: Vec<Val> = []
     for i in 1..groups.len() {
         let name = names.get_cloned(i - 1) ?? .Null
         let fields: Vec<Val> = match groups[i] {
             .Some(s) => {
-                let len = chars(hay[s.lo..s.hi]).to_f64()
-                let off = if s.lo >= whole.lo { offset + chars(hay[whole.lo..s.lo]).to_f64() } else { chars(hay[0..s.lo]).to_f64() }
+                let len = chars(h.text(v)[s.lo..s.hi]).to_f64()
+                let off = if s.lo >= whole.lo { offset + chars(h.text(v)[whole.lo..s.lo]).to_f64() } else { chars(h.text(v)[0..s.lo]).to_f64() }
                 let text: Val = .Str { at: at + s.lo.to_u32(), len: (s.hi - s.lo).to_u32() }
                 if len == 0.0 { [words[0], .Num { x: off }, words[2], text, words[1], .Num { x: 0.0 }, words[4], name] }
                 else { [words[0], .Num { x: off }, words[1], .Num { x: len }, words[2], text, words[4], name] }
@@ -107,7 +199,7 @@ fn Heap.match_object(mut h: Heap, v: Val, hay: [u8], groups: Vec<Option<regex.Sp
     }
     let list = h.array(captures)
     let text: Val = .Str { at: at + whole.lo.to_u32(), len: (whole.hi - whole.lo).to_u32() }
-    h.object_of([words[0], .Num { x: offset }, words[1], .Num { x: chars(hay[whole.lo..whole.hi]).to_f64() }, words[2], text, words[3], list])
+    h.object_of([words[0], .Num { x: offset }, words[1], .Num { x: chars(h.text(v)[whole.lo..whole.hi]).to_f64() }, words[2], text, words[3], list])
 }
 
 /// The named groups of a match as an object.

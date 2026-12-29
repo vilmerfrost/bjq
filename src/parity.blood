@@ -337,4 +337,47 @@ const PARITY: str = r###"
 {"g":"lists","a":["-nc","{\"a\":[1,2,3]}|to_entries"],"o":"[{\"key\":\"a\",\"value\":[1,2,3]}]\n","c":0}
 {"g":"core","a":["-nc","{\"a\":1}*2"],"o":"","c":5}
 {"g":"values","i":"\"\\ud800x\"","a":["."],"o":"","c":5}
+{"g":"core","i":"[{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12},[1]]","a":["-c",".[0] as $o | [range(25) | $o + {(\"x\\(.)\"): .}] | length"],"o":"25\n","c":0}
+{"g":"core","i":"[{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12},[1]]","a":["-c",".[0] as $o | ($o + {a:1,b:2,\"\":3}) as $a | ($o + {z:10,\"\":99}) as $b | [$a[\"\"],$b[\"\"],($b|has(\"\"))]"],"o":"[3,99,true]\n","c":0}
+{"g":"text","a":["-nc","[\"\"*infinite,\"\"*1e18, \"foo\"*0.3, (\"éz\"*17 | length)]"],"o":"[\"\",\"\",\"\",34]\n","c":0}
+{"g":"text","a":["-nc","(\"a\"*500000)|length"],"o":"500000\n","c":0}
+{"g":"text","a":["-nc","[\"a\"] | join(1)"],"o":"\"a\"\n","c":0}
+{"g":"text","a":["-nc","\"YQ==YQ==\"|@base64d"],"o":"\"a\"\n","c":0}
+{"g":"text","a":["-nc","\"YQ==\\n\"|@base64d"],"o":"\"a\"\n","c":0}
+{"g":"text","a":["-nc","\"Y Q==\"|@base64d"],"o":"","c":5}
+{"g":"text","a":["-nc","[\"a\\u0000b\"]|@tsv"],"o":"\"a\\\\0b\"\n","c":0}
+{"g":"text","a":["-nc","\"\\\"a\\nb\\\"\" | fromjson"],"o":"","c":5}
+{"g":"paths","a":["-nc","1 | .a.b?"],"o":"","c":5}
+{"g":"paths","a":["-nc","[1] | .a.b?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|.[].a?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|.a[0]?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|.[0].a?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|.a[:2]?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|.a[]?"],"o":"","c":5}
+{"g":"paths","a":["-nc","1|(.a.b)?"],"o":"","c":0}
+{"g":"paths","a":["-nc","{i:1,a:[3,4]}|.a[.i]?"],"o":"4\n","c":0}
+{"g":"paths","a":["-nc","1|.[error(\"boom\")]?"],"o":"","c":5}
+{"g":"paths","a":["-nc","[1,2,3][{\"foo\":1,\"bar\":2}]"],"o":"","c":5}
+{"g":"paths","a":["-nc","\"abc\"[{\"start\":1,\"foo\":2}]"],"o":"","c":5}
+{"g":"paths","a":["-nc","[1,2,3][{\"start\":1,\"end\":null}]"],"o":"[2,3]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}|contains({\"a\":\"x\"})"],"o":"false\n","c":0}
+{"g":"core","a":["-nc","[{\"a\":1}]|contains([{\"a\":\"x\"}])"],"o":"false\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}|inside({\"a\":\"x\"})"],"o":"false\n","c":0}
+{"g":"core","a":["-nc","1|contains(\"x\")"],"o":"","c":5}
+{"g":"flags","i":"false\n","a":["-ec","halt"],"o":"","c":0}
+{"g":"flags","i":"false\n","a":["-ec","halt_error(0)"],"o":"","c":0}
+{"g":"flags","i":"false\n","a":["-ec","false,halt"],"o":"false\n","c":0}
+{"g":"flags","i":"false\n","a":["-ec","null,halt_error(0)"],"o":"null\n","c":0}
+{"g":"flags","i":"false\n","a":["-ec","halt_error(7)"],"o":"","c":7}
+{"g":"regex","a":["-nc","\"a\\nb\"|test(\"a.b\";\"m\")"],"o":"true\n","c":0}
+{"g":"regex","a":["-nc","\"abc\"|match(\"a|ab\";\"l\").string"],"o":"\"ab\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab abb\"|[match(\"a|b+\";\"lg\")|[.offset,.string]]"],"o":"[[4,\"bb\"]]\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|match(\"(?<x>a|ab)\";\"l\")"],"o":"{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[{\"offset\":0,\"length\":2,\"string\":\"ab\",\"name\":\"x\"}]}\n","c":0}
+{"g":"regex","a":["-nc","\"AAa\"|match(\"a+?\";\"il\").string"],"o":"\"AAa\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|gsub(\"a|ab\";\"l\";\"l\")"],"o":"\"l\"\n","c":0}
+{"g":"values","i":"\"a\nb\"","a":["-c","."],"o":"","c":5}
+{"g":"flags","a":["-nc","($ENV.TORTURE == env.TORTURE)"],"o":"true\n","c":0}
+{"g":"flags","a":["--raw-output0","-nc","\"ab\",1,null"],"o":"ab\u00001\u0000null\u0000","c":0}
+{"g":"flags","a":["--raw-output0","-nc","\"ab\\u0000c\""],"o":"","c":5}
+{"g":"regex","a":["-nc","[\"abc\"|match(\"a(?=b)|ab\";\"l\").string, (\"aaaa\"|match(\"(a)\\\\1|aaa\";\"l\").string)]"],"o":"[\"ab\",\"aaa\"]\n","c":0}
 "###

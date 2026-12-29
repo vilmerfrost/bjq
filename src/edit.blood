@@ -138,15 +138,23 @@ fn Heap.render_text(mut h: Heap, f: Loaded, kind: Syntax) -> str fails { Stopped
     let again = try { h.documents(std.bytes.of_str(out), kind)? } catch {
         BadText { why, .. } => fail Stopped { why: "Could not edit ${f.path}: the new text would not be valid ($why). It stays as it is", code: 5 },
     }
-    let same = again.len() == new.len()
-    for i in 0..std.num.min(again.len(), new.len()) { if !h.equal(again[i], new[i]) { same = false } }
-    if !same { fail Stopped { why: "Could not edit ${f.path} without a change to other parts, such as an anchor or a comment. It stays as it is", code: 5 } }
+    for i in 0..std.num.min(again.len(), new.len()) {
+        if h.equal(again[i], new[i]) { continue }
+        let changes = h.changes(again[i], new[i])
+        let first = if changes.is_empty() { "." } else { path_text(changes[0].path) }
+        let doc = if new.len() > 1 { " in document ${i + 1}" } else { "" }
+        fail Stopped { why: "Could not edit ${f.path} without a change to other parts, such as an anchor or a comment. First difference at $first$doc. It stays as it is", code: 5 }
+    }
+    if again.len() != new.len() {
+        let doc = std.num.min(again.len(), new.len()) + 1
+        fail Stopped { why: "Could not edit ${f.path}. First difference at . in document $doc (document count changed). It stays as it is", code: 5 }
+    }
     out
 }
 
 // ---- The command ----
 
-fn edit_one(path: str, o: Options, mut r: Runner, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc } fails { std.sys.IoError, Stopped } {
+fn edit_one(path: str, o: Options, mut r: Runner, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, Stopped } {
     let real = target_path(path)?
     // Serialize the entire read-modify-write operation. A preview never takes a writer lock.
     let held: Option<std.os.Fd> = if o.dry_run { .None } else { .Some(lock_folder(std.path.parent(real) ?? ".")?) }
@@ -170,6 +178,7 @@ fn edit_one(path: str, o: Options, mut r: Runner, mut h: Heap) needs { std.sys.F
     if kind == Syntax.Json && !many && h.kept.len() > 1 { fail Stopped { why: "the filter gave ${h.kept.len()} results for one value, so $path stays as it is", code: 5 } }
     let new = if kind == Syntax.Json { h.render_json(f, o, many) } else { std.bytes.of_str(h.render_text(f, kind)?) }
     if h.full { fail Stopped { why: "$path is too large", code: 5 } }
+    if o.diff { std.sys.Stdio.write_out(unified(path, f.bytes, new))?; return }
     if o.dry_run { std.sys.Stdio.write_out(new)?; return }
     if std.bytes.eq(new, f.bytes) { return }
     commit(f, new)?

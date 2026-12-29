@@ -1,0 +1,113 @@
+namespace bjq
+
+test "branches of an indexed object never share a mutable key table" {
+    let doc = r#"[{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12},[1]]"#
+    assert results(r#".[0] as $o | [range(25) | $o + {("x\(.)"): .}] | length"#, doc)? == "25"
+    assert results(r#".[0] as $o | ($o + {a:1,b:2,"":3}) as $a | ($o + {z:10,"":99}) as $b | [$a[""],$b[""],($b|has(""))]"#, doc)? == "[3,99,true]"
+}
+
+test "repeat handles empty inputs and fills the last partial doubling" {
+    assert results(r#"[""*infinite, ""*1e18, "xx"*0.3, "é"*5]"#, "null")? == "[\"\",\"\",\"\",\"ééééé\"]"
+    assert results(r#""abc"*infinite"#, "null")?.starts_with("! Repeat string result too long")
+}
+
+test "JSON rejects every unescaped control in strings and keys" {
+    for n in 0..32u32 {
+        let c = std.text.from_scalar(n)
+        assert (try echo("\"$c\"")).is_err()
+        assert (try echo("{\"$c\":1}")).is_err()
+    }
+    assert echo("[true,false,null,-45,10]")? == "[true,false,null,-45,10]"
+    assert results(r#""\"a\nb\""|fromjson"#, "null")?.starts_with("!")
+}
+
+test "optional access keeps errors from the base and index expression" {
+    for f in [".a.b?", ".a[0]?", ".a[]?", ".a[:2]?", ".[].a?", ".[0].a?", ".[error(\"boom\")]?"] {
+        assert results(f, "1")?.starts_with("!")
+    }
+    assert results("(.a.b)?", "1")? == ""
+    assert results(".a[.i]?", "{\"a\":[3,4],\"i\":1}")? == "4"
+    assert results("[.[] | .x?]", "[{},1,{\"x\":3}]")? == "[null,3]"
+}
+
+test "nested containment and slice keys follow jq" {
+    assert results("contains([{a:1}])", "[{\"a\":\"x\"}]")? == "false"
+    assert results("inside({a:1})", "{\"a\":\"x\"}")? == "false"
+    assert results("contains(1)", "\"x\"")?.starts_with("!")
+    assert results(".[{start:1,end:null}]", "[1,2,3]")? == "[2,3]"
+    assert results(".[{start:1,foo:2}]", "\"abc\"")?.starts_with("!")
+}
+
+test "collection leaves growth room for a compacted live array" {
+    let h = Heap.new()
+    let m = Machine.new(Program {})
+    let live = h.array(Vec.filled(100_000, Val.Null))
+    m.vars.push(live)
+    m.collect(mut h)?
+    let updated = h.push(m.vars[0], .Null)
+    assert h.len(updated) == 100_001 && h.used() < m.limit
+}
+
+test "environment constants survive resets and are absent from ordinary programs" {
+    provide { std.sys.Host } {
+        let h = Heap.new()
+        let plain = prepare(parse_args(["."])?, mut h)?
+        assert plain.env_sites.is_empty()
+        let prog = prepare(parse_args(["$$ENV,env"])?, mut h)?
+        assert prog.env_sites.len() == 2
+        let first = prog.code[prog.env_sites[0].to_u64()]
+        let second = prog.code[prog.env_sites[1].to_u64()]
+        let .Const { v: a } = first else { assert false; return }
+        let .Const { v: b } = second else { assert false; return }
+        h.reset()
+        let .Obj { id: i } = a else { assert false; return }
+        let .Obj { id: j } = b else { assert false; return }
+        assert i == j && i.to_u64() < h.keep_nodes
+        let own = prepare(parse_args(["--arg", "ENV", "mine", "$$ENV"])?, mut h)?
+        assert own.env_sites.is_empty()
+    }
+}
+
+test "regex reuses patterns and keeps longest match captures" {
+    assert results(r#""a\nb"|test("a.b";"m")"#, "null")? == "true"
+    assert results(r#""ab abb"|[match("a|b+";"lg")|[.offset,.string]]"#, "null")? == "[[4,\"bb\"]]"
+    assert results(r#""ab"|match("(?<x>a|ab)";"l").captures[0].string"#, "null")? == "\"ab\""
+    assert results(r#"["abc"|match("a(?=b)|ab";"l").string, ("aaaa"|match("(a)\\1|aaa";"l").string)]"#, "null")? == "[\"ab\",\"aaa\"]"
+    assert results(r#""abbcc"|match("a(?=b)|bb|cc";"l").string"#, "null")? == "\"bb\""
+    assert results(r#"["ax","xa","z"]|map(test("a"))"#, "null")? == "[true,true,false]"
+}
+
+test "base64 padding, TSV NUL, host year formatting and singleton joins" {
+    assert results(r#"["YQ==YQ==","YQ==\n"]|map(@base64d)"#, "null")? == "[\"a\",\"a\"]"
+    assert results(r#"["a\u0000b"]|@tsv"#, "null")? == "\"a\\\\0b\""
+    assert results(r#"[99,0,1,0,0,0,0,0]|strftime("%Y")"#, "null")? == (if std.os.target() is .MacOs { "\"0099\"" } else { "\"99\"" })
+    assert results(r#"["a"]|join(1)"#, "null")? == "\"a\""
+}
+
+test "unknown calls and variables keep their source locations" {
+    let message = why_not(". |\n  map_value(.)")
+    assert message.contains("Did you mean map_values/1?") && message.ends_with("line 2, column 3\n      map_value(.)\n      ^")
+    assert why_not("split").contains("split/1, split/2")
+    assert why_not(". |\n  {$$missing}").contains("line 2, column 4")
+    assert why_not("\"é\" | $$missing").contains("line 1, column 7")
+}
+
+test "preview prints only joined hunks and preserves missing line endings" {
+    assert unified("a", "same", "same") == ""
+    assert unified("a", "", "x\n") == "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+x\n"
+    assert unified("a", "x", "") == "--- a/a\n+++ b/a\n@@ -1 +0,0 @@\n-x\n\\ No newline at end of file\n"
+    let text = unified("a", "a\nb\nc\nd\ne\nf\ng\n", "A\nb\nc\nd\ne\nf\nG\n")
+    assert text == "--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n-a\n+A\n b\n c\n@@ -5,3 +5,3 @@\n e\n f\n-g\n+G\n"
+}
+
+test "preview, raw zero, multiple schema files and attached values" {
+    let o = parse_args(["-i", "--diff", ".", "a"])?
+    assert o.command == Command.Edit && o.diff && o.dry_run
+    let raw = parse_args(["--raw-output0", ".", "a", "-", "b"])?
+    assert raw.nul && raw.raw && raw.files.len() == 3
+    assert parse_args(["schema", "a", "b"])?.files.len() == 2
+    for args in ["--indent=SECRET", "--from-file=SECRET", "schema --max-depth=SECRET"] {
+        let why = refusal(args.split(" "))
+        assert why.contains("space") && !why.contains("SECRET")
+    }
+}

@@ -98,7 +98,9 @@ fn is_num(v: Val) -> bool { v is .Num { .. } | .Lit { .. } }
 
 /// The bounds that a slice key names, for `len` elements.
 fn Heap.bounds(mut h: Heap, key: Val, len: u64) -> (u64, u64) fails { Raised } {
-    let (a, b) = (h.field(key, "start") ?? .Null, h.field(key, "end") ?? .Null)
+    let (.Some(a), .Some(b)) = (h.field(key, "start"), h.field(key, "end")) else {
+        fail h.raise("Array/string slice indices must be integers")
+    }
     if h.len(key) != 2 || !(a is .Null || is_num(a)) || !(b is .Null || is_num(b)) { fail h.raise("Array/string slice indices must be integers") }
     let n = len.to_f64()
     let from = if a is .Null { 0.0 } else { h.num(a) }
@@ -386,9 +388,19 @@ fn Heap.repeat(mut h: Heap, s: Val, times: f64) -> Val fails { Raised } {
     if times.is_nan() || times < 0.0 { return .Null }
     let .Str { at, len } = s else { return .Null }
     let n = times.floor()
+    if len == 0 || n == 0.0 { return h.str("") }
     if n * len.to_f64() > 2_147_483_647.0 { fail h.raise("Repeat string result too long") }
     let start = h.bytes.len()
-    for _ in 0..n.to_u64() { h.copy_bytes(at.to_u64(), len.to_u64()) }
+    let total = n.to_u64() * len.to_u64()
+    if start + total > TEXT_LIMIT { h.full = true; return .Null }
+    h.bytes.resize_u8(start + total, 0)
+    let filled = len.to_u64()
+    h.bytes.copy_within(start, at.to_u64(), filled)
+    while filled < total {
+        let take = std.num.min(filled, total - filled)
+        h.bytes.copy_within(start + filled, start, take)
+        filled += take
+    }
     h.str_tail(start)
 }
 
@@ -448,7 +460,7 @@ pub fn Heap.to_json(mut h: Heap, v: Val) -> Val {
 fn Heap.join(mut h: Heap, list: Val, sep: Val) -> Val fails { Raised } {
     let items = h.values_of(list)?
     if items.is_empty() { return h.str("") }
-    if !(sep is .Str { .. } | .Null) && items.len() > 0 { let e = h.str(""); let _ = h.add(e, sep)? }
+    if !(sep is .Str { .. } | .Null) && items.len() > 1 { let e = h.str(""); let _ = h.add(e, sep)? }
     let out: Vec<u8> = []
     for i in 0..items.len() {
         if i > 0 { out.push_bytes(h.text(sep)) }
@@ -654,7 +666,10 @@ fn Heap.contains(mut h: Heap, a: Val, b: Val, depth: u32) -> bool fails { Raised
             want.len == 0 || (want.len <= text.len && std.bytes.find(text, 0, text.len, want) + want.len <= text.len)
         },
         _ => {
-            if kind_name(a) != kind_name(b) { fail h.pair_error(a, b, "cannot have their containment checked") }
+            if kind_name(a) != kind_name(b) {
+                if depth > 0 { return false }
+                fail h.pair_error(a, b, "cannot have their containment checked")
+            }
             h.equal(a, b)
         },
     }

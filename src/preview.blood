@@ -1,0 +1,87 @@
+namespace bjq
+
+// Line ranges are half open. Keep the final newline in each line so a missing
+// newline and a CRLF survive a preview.
+@derive(Copy)
+struct Hunk { a: u64, b: u64, end_a: u64, end_b: u64 }
+
+fn preview_lines(data: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(data.len, std.bytes.find_byte(data, at, data.len, '\n') + 1)
+        lines.push(std.text.from_utf8_lossy(data[at..end]))
+        at = end
+    }
+    lines
+}
+
+/// Grow both windows together until a line occurs in both. The first common
+/// line resynchronizes an insertion or deletion without a quadratic matrix.
+fn resync(a: Vec<str>, b: Vec<str>, i: u64, j: u64) -> (u64, u64) {
+    let left: Map<str, u64> = Map.new()
+    let right: Map<str, u64> = Map.new()
+    let (x, y) = (i, j)
+    while x < a.len() || y < b.len() {
+        if x < a.len() && y < b.len() && a[x] == b[y] { return (x, y) }
+        if x < a.len() {
+            if right.lookup(a[x]) is .Some(k) { return (x, k) }
+            if !left.contains(a[x]) { left.insert(a[x].clone(), x) }
+            x += 1
+        }
+        if y < b.len() {
+            if left.lookup(b[y]) is .Some(k) { return (k, y) }
+            if !right.contains(b[y]) { right.insert(b[y].clone(), y) }
+            y += 1
+        }
+    }
+    (x, y)
+}
+
+fn preview_line(mut out: str, sign: str, line: str) {
+    out.push(sign)
+    out.push(line)
+    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+}
+
+fn line_range(start: u64, end: u64) -> str {
+    if start == end { return "$start,0" }
+    if end == start + 1 { return "${start + 1}" }
+    "${start + 1},${end - start}"
+}
+
+fn unified(path: str, before: [u8], after: [u8]) -> str {
+    if std.bytes.eq(before, after) { return "" }
+    let (a, b) = (preview_lines(before), preview_lines(after))
+    let changes: Vec<Hunk> = []
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] { i += 1; j += 1; continue }
+        let (x, y) = resync(a, b, i, j)
+        changes.push(Hunk { a: i, b: j, end_a: x, end_b: y })
+        i = x
+        j = y
+    }
+    let out = "--- a/$path\n+++ b/$path\n"
+    let k: u64 = 0
+    while k < changes.len() {
+        let first = changes[k]
+        let lead = std.num.min(first.a, 2)
+        i = first.a - lead
+        j = first.b - lead
+        let last = k
+        while last + 1 < changes.len() && changes[last + 1].a <= changes[last].end_a + 4 { last += 1 }
+        let x = std.num.min(a.len(), changes[last].end_a + 2)
+        let y = std.num.min(b.len(), changes[last].end_b + 2)
+        out.push("@@ -${line_range(i, x)} +${line_range(j, y)} @@\n")
+        while k <= last {
+            let change = changes[k]
+            while i < change.a { preview_line(mut out, " ", a[i]); i += 1; j += 1 }
+            while i < change.end_a { preview_line(mut out, "-", a[i]); i += 1 }
+            while j < change.end_b { preview_line(mut out, "+", b[j]); j += 1 }
+            k += 1
+        }
+        while i < x { preview_line(mut out, " ", a[i]); i += 1 }
+    }
+    out
+}

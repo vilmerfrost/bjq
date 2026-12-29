@@ -2,7 +2,7 @@ namespace bjq
 
 // The command line. An unknown flag is named, never ignored.
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.0.1"
 
 @derive(Copy, Eq)
 pub enum Command { Query, Edit, Schema, Torture, Help, Version }
@@ -18,9 +18,9 @@ pub struct Named { name: str, text: str, how: NamedHow }
 pub struct Options {
     command: Command = .Query,
     filter: Option<str> = .None, filter_file: Option<str> = .None, files: Vec<str> = [],
-    raw: bool = false, join: bool = false, status: bool = false, no_input: bool = false, slurp: bool = false,
+    raw: bool = false, nul: bool = false, join: bool = false, status: bool = false, no_input: bool = false, slurp: bool = false,
     unbuffered: bool = false, raw_input: bool = false,
-    in_place: bool = false, dry_run: bool = false,
+    in_place: bool = false, dry_run: bool = false, diff: bool = false,
     json: bool = false, all: bool = false,
     style: Style = Style {}, style_set: bool = false, syntax: Syntax = .Auto,
     named: Vec<Named> = [], positional: Vec<Named> = [],
@@ -60,12 +60,20 @@ fn ArgReader.style(mut r: ArgReader, s: Style) { r.o.style = Style { indent: s.i
 fn flag_name(flag: str) -> str { let end = flag.find("=") ?? flag.len(); flag[0..end].clone() }
 
 fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
-    if flag.contains("=") { fail Usage { why: "unknown flag ${flag_name(flag)}" } }
+    if flag.contains("=") {
+        let name = flag_name(flag)
+        if name == "--indent" || name == "--from-file" || (name == "--max-depth" && r.o.command == Command.Schema) {
+            let value = if name == "--from-file" { "FILE" } else { "N" }
+            fail Usage { why: "use $name $value with a space instead of '='" }
+        }
+        fail Usage { why: "unknown flag $name" }
+    }
     if r.o.command == Command.Schema && flag != "--max-depth" && flag != "--json" && flag != "--toml" && flag != "--yaml" && flag != "--help" {
         fail Usage { why: "unknown flag $flag for bjq schema" }
     }
     match flag {
         "--raw-output" => r.o.raw = true,
+        "--raw-output0" => { r.o.raw = true; r.o.nul = true },
         "--join-output" => { r.o.raw = true; r.o.join = true },
         "--compact-output" => r.style(COMPACT),
         "--tab" => r.style(Style { indent: 1, tab: true }),
@@ -87,6 +95,7 @@ fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
         "--from-file" => r.o.filter_file = .Some(r.take(flag, "a file")?),
         "--in-place" => r.o.in_place = true,
         "--dry-run" => r.o.dry_run = true,
+        "--diff" => { r.o.diff = true; r.o.dry_run = true },
         "--json" => if r.o.command == Command.Schema { r.o.json = true } else { r.syntax(.Json)? },
         "--toml" => r.syntax(.Toml)?,
         "--yaml" => r.syntax(.Yaml)?,
@@ -166,28 +175,28 @@ fn ArgReader.settle(mut r: ArgReader) fails { Usage } {
     if r.o.command != Command.Schema && r.o.filter_file.is_none() && r.plain.len() > 0 { r.o.filter = .Some(r.plain[0].clone()); from = 1 }
     for i in from..r.plain.len() { r.o.files.push(r.plain[i].clone()) }
     if r.o.command == Command.Schema {
-        if r.o.files.len() != 1 { fail Usage { why: "schema needs one file, or - for standard input" } }
+        if r.o.files.is_empty() { fail Usage { why: "schema needs one file or more, or - for standard input" } }
     }
-    if r.o.files.len() == 1 && r.o.files[0] == "-" { r.o.files.clear() }
     if r.o.raw_input {
         if r.o.syntax != Syntax.Auto { fail Usage { why: "--raw-input reads plain text, so it does not go with --json, --toml or --yaml" } }
         r.o.syntax = .Raw
     }
     if !r.o.in_place && !r.o.dry_run { return }
     r.o.command = .Edit
-    if r.o.files.is_empty() { fail Usage { why: "--in-place and --dry-run need a file to edit" } }
+    if r.o.files.is_empty() || r.o.files.contains("-") { fail Usage { why: "--in-place and --dry-run need a file to edit" } }
     if r.o.filter.is_none() && r.o.filter_file.is_none() { fail Usage { why: "no filter given" } }
     for (on, flag) in [(r.o.raw_input, "--raw-input"), (r.o.raw, "--raw-output"), (r.o.no_input, "--null-input"), (r.o.slurp, "--slurp"), (r.o.status, "--exit-status")] {
         if on { fail Usage { why: "$flag does not go with --in-place" } }
     }
 }
 
-pub const HELP: str = "bjq - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
+pub const HELP: str = "bjq 1.0.1 - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
 
   bjq [FLAGS] FILTER [FILE...]       query files or standard input
   bjq -i FILTER FILE...              edit files in place, all or nothing for each file
-  bjq schema FILE|- [--max-depth N] [--json]
-                                     show the shape of a file in a few tokens
+  bjq schema FILE... [--max-depth N] [--json]
+                                     summarize files together (- reads stdin)
+                                     JSON lists 32 fields per object plus omitted_keys
   bjq torture-check --all [--json]   run the built-in checks
 
 Input     .toml, .yaml and .yml files are read as such, all else as JSON or JSONL.
@@ -197,6 +206,7 @@ Input     .toml, .yaml and .yml files are read as such, all else as JSON or JSON
   -R, --raw-input                    each line is a string
 Output
   -r, --raw-output                   print strings without quotes
+  --raw-output0                      like -r with NUL separators, reject embedded NUL
   -j, --join-output                  like -r, without line ends
   -c, --compact-output               one line for each result
   -S, --sort-keys                    sort the keys of objects
@@ -214,11 +224,12 @@ Variables
 Editing
   -i, --in-place                     replace the file with the result
   --dry-run                          print what -i would write, and write nothing
+  --diff                             preview unified hunks with two context lines, no writes
   Files with multiple hard links, secrets and .git/hooks are off limits.
   Edits also refuse symbolic links and require a folder lock before reading.
   -h, --help    -V, --version
 
-Exit status: 0 done. With -e: 1 when the last result is false or null, 4 without a result.
+Exit status: 0 done. With -e: 1 when the last result is false or null, 4 without a result. Explicit halt status wins.
 2 bad usage, or a file that cannot be read. 3 bad filter, or a file that is off limits. 5 an error in the filter,
 malformed input, or a failed write.
 "

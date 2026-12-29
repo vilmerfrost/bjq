@@ -51,19 +51,21 @@ fn syntax_of(path: str) -> Syntax {
 fn Source.advance(mut s: Source) -> bool needs { std.sys.Fs } fails { BadInput } {
     if s.files.is_empty() {
         if s.next_file > 0 { return false }
+        s.next_file = 1
         s.name = .None
     } else {
         if s.next_file >= s.files.len() { return false }
         let path = s.files[s.next_file].clone()
         s.next_file += 1
-        let fd = try { open_input(path)? } catch {
-            Refusal.Fenced { why } => fail BadInput { why: "file is off limits: $why", fenced: true, fatal: true },
-            Refusal.Missing { why } => fail BadInput { why: "Could not open $path: $why" },
+        if path == "-" { s.name = .None } else {
+            let fd = try { open_input(path)? } catch {
+                Refusal.Fenced { why } => fail BadInput { why: "file is off limits: $why", fenced: true, fatal: true },
+                Refusal.Missing { why } => fail BadInput { why: "Could not open $path: $why" },
+            }
+            if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+            s.name = .Some(path)
         }
-        if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
-        s.name = .Some(path)
     }
-    if s.files.is_empty() { s.next_file = 1 }
     s.current = if s.syntax == Syntax.Auto { syntax_of(s.title()) } else { s.syntax }
     s.open = true
     s.ended = false
@@ -75,15 +77,26 @@ fn Source.advance(mut s: Source) -> bool needs { std.sys.Fs } fails { BadInput }
 }
 
 /// Reads on until there are `want` unread bytes, or the end.
-fn Source.fill(mut s: Source, want: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+fn Source.fill(mut s: Source, want: u64) needs { std.os.Libc, std.sys.Stdio } fails { BadInput } {
     s.count_lines()
     if s.at > 0 { s.buf.consume(s.at); s.at = 0; s.counted = 0 }
     try {
         while !s.ended && s.buf.len() < want {
-            let n = match s.fd { .Some(f) => std.sys.Fs.read_some(f, mut s.buf)?, .None => std.sys.Stdio.read_in(mut s.buf)? }
+            // A partial record already occupies some of the first 64 KiB.
+            let room = if s.buf.len() < 65_536 { 65_536 - s.buf.len() } else { 65_536 }
+            let n = match s.fd {
+                .Some(f) => s.buf.read_from_fd_upto(f, room)?,
+                .None => std.sys.Stdio.read_in(mut s.buf)?,
+            }
             if n == 0 { s.ended = true }
         }
-    } catch { std.sys.IoError { path: _, kind } => { let name = s.title(); fail BadInput { why: "Could not read $name: ${kind.message()}", fatal: true } } }
+    } catch {
+        std.sys.IoError { path: _, kind } => fail BadInput { why: "Could not read <stdin>: ${kind.message()}", fatal: true },
+        std.os.Errno { code } => {
+            let error = std.os.Errno { code }
+            fail BadInput { why: "Could not read ${s.title()}: ${error.message()}", fatal: true }
+        },
+    }
 }
 
 pub fn Source.title(s: Source) -> str { if s.name is .Some(n) { n.clone() } else { "<stdin>" } }
@@ -106,7 +119,7 @@ pub fn Source.line(mut s: Source) -> u64 {
 }
 
 /// The next value, or none at the end of the last input.
-pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { BadInput } {
     loop {
         if h.waiting.len() > 0 { let i = h.waiting.len() - 1; let v = h.waiting[i]; h.waiting.truncate(i); return .Some(v) }
         if !s.open { if !s.advance()? { return .None } }
@@ -118,7 +131,7 @@ pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs
     }
 }
 
-fn Source.read_value(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+fn Source.read_value(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Stdio, std.os.Libc } fails { BadInput } {
     let size: u64 = 1
     loop {
         skip_space(s.buf, mut s.at)
@@ -151,7 +164,7 @@ fn Source.read_value(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.
     }
 }
 
-fn Source.read_line(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+fn Source.read_line(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Stdio, std.os.Libc } fails { BadInput } {
     let seen: u64 = 0
     loop {
         let data = s.buf.view_of()
@@ -168,7 +181,7 @@ fn Source.read_line(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.F
 }
 
 /// Reads the rest of the input as one text.
-pub fn Source.read_all(mut s: Source, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+pub fn Source.read_all(mut s: Source, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { BadInput } {
     loop {
         if !s.open { if !s.advance()? { return } }
         while !s.ended { s.fill(s.buf.len() + 1)? }
@@ -179,7 +192,7 @@ pub fn Source.read_all(mut s: Source, mut out: Vec<u8>) needs { std.sys.Fs, std.
 }
 
 /// TOML and YAML mean nothing before their end, so the whole file is read.
-fn Source.read_document(mut s: Source, kind: Syntax, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+fn Source.read_document(mut s: Source, kind: Syntax, mut h: Heap) needs { std.sys.Stdio, std.os.Libc } fails { BadInput } {
     while !s.ended { s.fill(s.buf.len() + 1)? }
     s.at = s.buf.len()
     let all: Vec<Val> = try { if kind == Syntax.Toml { let v = h.read_toml(s.buf)?; let one: Vec<Val> = [v]; one } else { h.read_yaml(s.buf)? } } catch {

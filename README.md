@@ -1,4 +1,4 @@
-# bjq
+# bjq 1.0.1
 
 `jq` for JSON, JSONL, TOML and YAML that also edits files in place and shows their shape in a few tokens. Made for coding
 agents. One binary in pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
@@ -10,7 +10,7 @@ bjq -i '.limits.requests = 200' app.toml           # a safe edit that keeps comm
 bjq schema log.jsonl                               # what is in there, before you ask for it
 ```
 
-- **It prints what jq prints.** 330 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
+- **It prints what jq prints.** 373 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
 - **It starts in the time of an empty process**, and reads 10,000 lines about three times as fast as jq.
 - **An edit is all or nothing**, and only the lines that have to change do.
 - **Secrets are off limits**, for reading and for writing.
@@ -22,6 +22,8 @@ Needs [Blood](https://github.com/anomalyco/blood) `0.0.26` and `clang` (on Linux
 ```sh
 git clone https://github.com/vilmerfrost/bjq && cd bjq
 blood build --release -o ./bjq
+# For a smaller Linux x86_64 executable, use this build instead.
+# blood build --release --opt s --lto full -o ./bjq
 ./bjq torture-check --all
 ```
 
@@ -29,38 +31,53 @@ blood build --release -o ./bjq
 
 `bjq [FLAGS] FILTER [FILE...]`, or standard input without a file. Files that end in `.toml`, `.yaml` or `.yml` are read as such,
 all else as JSON or JSONL. `--json`, `--toml` and `--yaml` name the format. YAML files with several documents give several values.
-Output is always JSON.
+Use `-` anywhere in the file list to read standard input at that point. For example, `bjq -s . first.json - last.json`
+combines three inputs in order. Output defaults to JSON.
 
 | Flag | Meaning |
 |---|---|
 | `-r`, `-j`, `-a` | Strings without quotes; also without line ends; ASCII only |
+| `--raw-output0` | Raw strings and a NUL after each result, including with `-j`. An embedded NUL in a raw string raises exit 5 |
 | `-c`, `--tab`, `--indent N`, `-S` | One line for each result; indentation; sorted keys |
 | `-n`, `-s`, `-R` | No input; all inputs in one array; each line is a string |
-| `-e` | The last result decides the exit status |
+| `-e` | The last result decides the exit status unless the filter calls `halt` or `halt_error` |
 | `--arg`, `--argjson`, `--rawfile`, `--slurpfile` | Variables: `--arg NAME TEXT` becomes `$NAME` |
 | `--args`, `--jsonargs` | What follows the filter goes to `$ARGS.positional` |
 | `-f FILE` | Read the filter from a file |
 | `--unbuffered` | Write each result at once |
 
 An unknown flag is an error that names the flag without repeating an attached `=VALUE`. `bjq --help` has the full list.
+Use spaces for option values, as in `--indent 2`, `--from-file query.jq` or `schema --max-depth 2`.
 The reader checks the format once per file, including when a JSONL stream follows a YAML or TOML file.
 
 The language is that of jq 1.8.2: paths, slices, `?`, `//`, `if`, `try`, `reduce`, `foreach`, `label`, functions, destructuring,
 `limit`, `path`, updates with `|=`, regular expressions, `@csv` and the other formats, dates in UTC, `input`, `$ENV`, SQL-style functions
 and streaming forms. Numbers keep their digits until you compute with them.
 
+- In `.a.b?` only the second lookup is optional. Use `(.a.b)?` to catch errors across the chain.
+- JSON strings and keys require escaped control characters, including in `fromjson`. A slice object needs both `start` and `end`.
+- Nested values of different types make `contains` and `inside` return false. A top-level type mismatch still raises an error.
+- Regex `m` lets a dot match a newline. Use `l` for the longest match, with the earliest match winning ties.
+  With lookaround or backreferences, longest matching can require several searches.
+- `@base64d` stops at padding. `@tsv` escapes NUL as `\0`. `join` ignores the separator for a single item.
+- As in the host jq, `strftime("%Y")` formats year 99 as `0099` on macOS and `99` on Linux.
+- The first reference to `$ENV` or `env` in a compiled filter requests one environment snapshot for the run.
+
 ### Different from jq
 
 - Not there: modules and `import`, `localtime`, `strflocaltime`, `builtins`, `modulemeta`, `get_search_list`, `gamma` and its
   relatives, the Bessel functions, `drem`, `modf`, `nextafter` and `nexttoward`. Colored output does not exist either.
 - Extra: `leaf_paths` and `date`. `--indent 0` prints one line, as in jq 1.7.
-- Messages about a wrong filter or regular expression have other words. Exit status 3 is the same.
+- Compile errors exit 3 and point to the source line and column. Unknown functions can include a suggested spelling or valid arities.
+  A regular expression that fails at run time exits 5.
 - Nesting ends at 10,000 levels in JSON, 128 in YAML and 64 in TOML.
 - TOML dates become strings.
 
 ## Edit
 
 `bjq -i FILTER FILE...` runs the filter on each file and replaces the file with the result. `--dry-run` prints the new text instead.
+Use `bjq --dry-run --diff '.port = 9090' app.toml` to preview unified hunks with two context lines.
+`--diff` implies a dry run even with `-i`. Unchanged files print nothing.
 
 ```
 $ bjq -i '.port = 9090 | .limits.hosts += ["c.example"]' app.toml
@@ -76,7 +93,7 @@ hosts = ["a.example", "b.example", "c.example"]
 
 In TOML and YAML, `bjq` works out what differs between the old and the new value and changes only that text. In JSON it keeps the
 indentation of the file. The new text is read again before it is written. If it does not hold exactly the value you asked for, the
-edit is refused and the file stays as it is.
+edit is refused and the file stays as it is. A failed comparison identifies the first differing path and, for multiple documents, the document number.
 
 1. The path must pass the fence. A symbolic link is refused; name the file itself.
 2. Lock the folder with `flock` before reading and hold it through the rename. If locking fails or takes over ten seconds,
@@ -91,8 +108,8 @@ that does not take the lock can still write in the instant between the last chec
 
 ## Schema
 
-`bjq schema FILE|- [--max-depth N] [--json]` folds every value into one shape and prints it in under 150 tokens. Large shapes lose
-their deepest levels first.
+`bjq schema FILE... [--max-depth N] [--json]` folds all values from all files into one shape. Use `-` for standard input.
+Text output targets 150 tokens and drops the deepest levels first.
 
 ```
 $ bjq schema log.jsonl
@@ -101,13 +118,14 @@ $ bjq schema ci.yml
 {on: [str (len=1)], jobs: {test: {runs-on: str, steps: [{uses?: str, run?: str} (len=2)]}}}
 ```
 
-`?` marks a key that some objects lack. `--json` gives the same as data.
+`?` marks a key that some objects lack. With `--json`, `keys` gives the total. Each expanded object lists up to 32 fields
+in first-seen order and reports any additional count in `omitted_keys`. The optional list covers the fields shown.
 
 ## Exit status
 
 | Exit | Meaning |
 |---|---|
-| 0 | Done |
+| 0 | Success, including explicit `halt` or `halt_error(0)` with `-e` |
 | 1, 4 | With `-e`: the last result was false or null; there was no result. `torture-check`: 1 when a check failed |
 | 2 | Bad usage, or a file that cannot be read |
 | 3 | The filter does not compile, or the file is off limits: a secret, or a symbolic link with `-i` |
@@ -117,12 +135,12 @@ $ bjq schema ci.yml
 
 Every path is held against the fence of [bsafe](https://github.com/vilmerfrost/bsafe), as written and as it resolves. Environment
 files, private keys, credential files, Git hooks under `.git/hooks` and regular files with multiple hard links are refused with
-exit 3. This also applies to `schema`, `-i`, `--dry-run`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
+exit 3. This also applies to `schema`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
 This keeps an agent from an accident. Text that comes in through standard input is not checked.
 
 ## Speed
 
-Median of cold processes, start and exit included, as `bjq torture-check --all` prints it.
+The following measurements are from the initial release. Run `bjq torture-check --all` for current local figures.
 
 | | macOS arm64 | | Linux x86_64 | |
 |---|---|---|---|---|
@@ -134,6 +152,8 @@ Median of cold processes, start and exit included, as `bjq torture-check --all` 
 
 The machines are an Apple M5 and an 8-core server. Process start is most of the first line: on a busy Mac it grew to 3.5 ms, and
 jq's to 4.7 ms. Memory grows with the largest single value, not with the length of the stream.
+For streaming reductions, collection starts at 4 MiB of heap and scales with live data. The suite measures both a filter
+and a constant-size `reduce inputs` accumulator over 200,000 records.
 
 ## Telemetry
 
@@ -143,7 +163,7 @@ machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it
 
 ## Verify
 
-`blood check && blood lint && blood test` (32 tests), then `./bjq torture-check --all` (41 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && blood test` (44 tests), then `./bjq torture-check --all` (45 checks). See [AGENTS.md](AGENTS.md).
 
 ## Credits
 

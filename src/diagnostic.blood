@@ -1,0 +1,44 @@
+namespace bjq
+
+// Probe the same tables as the compiler. Only inline instructions need a separate entry.
+fn builtin(w: str, n: u32) -> bool {
+    if native_named(w, n).is_some() || prelude("$w/$n").is_some() { return true }
+    match n {
+        0 => w is "empty" | "input" | "debug" | "stderr" | "now" | "env" | "input_filename" | "input_line_number" | "halt",
+        1 => w is "select" | "map" | "path" | "first" | "range" | "getpath" | "halt_error",
+        2 => w == "range",
+        _ => false,
+    }
+}
+
+/// One inserted, deleted or substituted character. Identifiers are ASCII.
+fn close_builtin(w: str, n: u32) -> Option<str> {
+    if w.len() > 32 || n > 4 { return .None }
+    for i in 0..=w.len() {
+        let left = w[0..i]
+        let right = w[i..]
+        if i < w.len() {
+            let shorter = "$left${w[i + 1..]}"
+            if builtin(shorter, n) { return .Some(shorter) }
+        }
+        for c in "abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars() {
+            let letter = std.text.from_scalar(c)
+            let longer = "$left$letter$right"
+            if builtin(longer, n) { return .Some(longer) }
+            if i < w.len() {
+                let other = "$left$letter${w[i + 1..]}"
+                if builtin(other, n) { return .Some(other) }
+            }
+        }
+    }
+    .None
+}
+
+fn missing_call(w: str, n: u32) -> str {
+    let why = "$w/$n is not defined"
+    let available: Vec<str> = []
+    for k in 0..=4u32 { if builtin(w, k) { available.push("$w/$k") } }
+    if !available.is_empty() { return "$why. Available: ${std.text.join(available, ", ")}" }
+    if close_builtin(w, n) is .Some(name) { return "$why. Did you mean $name/$n?" }
+    why
+}

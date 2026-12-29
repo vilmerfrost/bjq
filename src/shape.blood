@@ -21,19 +21,20 @@ struct Shapes { all: Vec<Shape> = [] }
 fn Shapes.new_one(mut s: Shapes) -> u32 { s.all.push(Shape {}); (s.all.len() - 1).to_u32() }
 
 /// The number of the field `name`. `guess` is where it was in the object before.
-fn Shapes.field(mut s: Shapes, at: u32, name: str, guess: u64) -> (u64, bool) {
+fn Shapes.field(mut s: Shapes, at: u32, name: [u8], guess: u64) -> (u64, bool) {
     let i = at.to_u64()
     let n = s.all[i].fields.len()
-    if guess < n { if s.all[i].fields[guess].name == name { return (guess, true) } }
+    if guess < n { if std.bytes.eq(s.all[i].fields[guess].name, name) { return (guess, true) } }
     if n <= 16 {
-        for k in 0..n { if s.all[i].fields[k].name == name { return (k, true) } }
+        for k in 0..n { if std.bytes.eq(s.all[i].fields[k].name, name) { return (k, true) } }
     } else {
         if s.all[i].index.is_empty() { for k in 0..n { let key = s.all[i].fields[k].name.clone(); s.all[i].index.insert(key, k.to_u32()) } }
-        if s.all[i].index.lookup(name) is .Some(k) { return (k.to_u64(), true) }
-        s.all[i].index.insert(name.clone(), n.to_u32())
+        if s.all[i].index.lookup_bytes(name) is .Some(k) { return (k.to_u64(), true) }
     }
+    let name_text = std.text.from_utf8_lossy(name)
+    if n > 16 { s.all[i].index.insert(name_text.clone(), n.to_u32()) }
     let of = s.new_one()
-    s.all[i].fields.push(Field { name: name.clone(), of })
+    s.all[i].fields.push(Field { name: name_text, of })
     (n, false)
 }
 
@@ -62,7 +63,7 @@ fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) {
             s.all[i].objects += 1
             for k in 0..h.len(v) {
                 let (key, x) = h.entry(v, k)
-                let (f, known) = s.field(at, h.as_text(key), k.to_u64())
+                let (f, known) = s.field(at, h.text(key), k.to_u64())
                 if known { s.all[i].fields[f].seen += 1 }
                 let of = s.all[i].fields[f].of
                 s.see(of, x, mut h)
@@ -243,6 +244,8 @@ fn Shapes.text(s: Shapes, root: u32, most: u32, suffix: str) -> str {
 
 // ---- JSON ----
 
+const JSON_FIELDS: u64 = 32
+
 fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val {
     let i = at.to_u64()
     let kinds: Vec<Val> = []
@@ -264,10 +267,15 @@ fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val
             let fields: Vec<Val> = []
             let optional: Vec<Val> = []
             for f in s.all[i].fields {
+                if fields.len() == JSON_FIELDS * 2 { break }
                 let name = h.str(f.name)
                 fields.push(name)
                 fields.push(s.to_json(f.of, depth + 1, most, mut h))
                 if f.seen < s.all[i].objects { optional.push(name) }
+            }
+            if n > JSON_FIELDS {
+                more.push(h.str("omitted_keys"))
+                more.push(.Num { x: (n - JSON_FIELDS).to_f64() })
             }
             more.push(h.str("fields"))
             more.push(h.object_of(fields))
@@ -280,8 +288,8 @@ fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val
     h.object_of(all)
 }
 
-/// `bjq schema FILE`. Returns the exit status.
-pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// `bjq schema FILE...`. Returns the exit status.
+pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let h = Heap.new()
     let shapes = Shapes {}
     let root = shapes.new_one()

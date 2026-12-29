@@ -17,6 +17,7 @@ pub enum Ast {
     Slice { of: u32, from: u32, to: u32 },
     Each { of: u32 },
     Try { body: u32, handler: u32 },
+    Optional { step: u32 },
     Interp { off: u32, n: u32 },
     Format { of: u32, fmt: Fmt },
     Collect { body: u32 },
@@ -37,10 +38,10 @@ pub enum Ast {
     Foreach { src: u32, pat: u32, init: u32, step: u32, out: u32 },
     /// Several patterns are tried in turn (`?//`).
     Bind { src: u32, off: u32, n: u32, body: u32 },
-    Var { name: u32 },
+    Var { name: u32, at: u64 },
     Label { name: u32, body: u32 },
-    Break { name: u32 },
-    Call { name: u32, off: u32, n: u32 },
+    Break { name: u32, at: u64 },
+    Call { name: u32, at: u64, off: u32, n: u32 },
     /// A parameter is the number of its name times two, plus one when it is a `$value`.
     Def { name: u32, off: u32, n: u32, body: u32, rest: u32 },
 }
@@ -288,11 +289,21 @@ fn Parser.clause(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilt
 // ---- Terms ----
 
 fn Parser.postfix(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    let step = p.peek(0) == '.'
     let a = p.term(mut t, mut h)?
     loop {
         p.blank()
         let c = p.peek(0)
-        if c == '?' && !p.sees("?//") { p.at += 1; a = t.add(.Try { body: a, handler: NONE }); continue }
+        if c == '?' && !p.sees("?//") {
+            p.at += 1
+            a = if step && (t.nodes[a.to_u64()] is .Index { .. } | .Slice { .. } | .Each { .. }) {
+                t.add(.Optional { step: a })
+            } else { t.add(.Try { body: a, handler: NONE }) }
+            step = false
+            continue
+        }
+        step = true
         if c == '[' { a = p.bracket(a, mut t, mut h)?; continue }
         if c != '.' || p.peek(1) == '.' { return a }
         p.at += 1
@@ -366,12 +377,13 @@ fn Parser.term(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter
     if c == '{' { p.at += 1; return p.object(mut t, mut h)? }
     if c == '@' { return p.format(mut t, mut h)? }
     if c == '$' {
+        let at = p.at
         p.at += 1
         p.blank()
         if p.eat_word("__loc__") { return p.location(mut t, mut h) }
         let w = p.word()?
         let name = t.name(w)
-        return t.add(.Var { name })
+        return t.add(.Var { name, at })
     }
     if !is_word_start(c) { fail p.stray() }
     p.keyword(mut t, mut h)?
@@ -454,6 +466,7 @@ fn Parser.object(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilt
         p.blank()
         if p.eat("}") { break }
         let c = p.peek(0)
+        let at = p.at
         let key: u32 = NONE
         let value: u32 = NONE
         if c == '$' {
@@ -462,10 +475,10 @@ fn Parser.object(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilt
                 let w = p.word()?
                 let name = t.name(w)
                 p.blank()
-                if p.peek(0) == ':' { key = t.add(.Var { name }) } else {
+                if p.peek(0) == ':' { key = t.add(.Var { name, at }) } else {
                     let k = h.str(w)
                     key = t.add(.Const { v: k })
-                    value = t.add(.Var { name })
+                    value = t.add(.Var { name, at })
                 }
             }
         } else if c == '(' {
@@ -526,7 +539,7 @@ fn Parser.keyword(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFil
             p.need(")")?
             return t.add(.Foreach { src, pat, init, step, out })
         },
-        "break" => { let name = p.var_name(mut t)?; return t.add(.Break { name }) },
+        "break" => { let name = p.var_name(mut t)?; return t.add(.Break { name, at: from }) },
         "null" => return t.add(.Const { v: .Null }),
         "true" => return t.add(.Const { v: .Bool { b: true } }),
         "false" => return t.add(.Const { v: .Bool { b: false } }),
@@ -544,7 +557,7 @@ fn Parser.keyword(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFil
     }
     let name = t.name(w)
     let off = t.list(args)
-    t.add(.Call { name, off, n: args.len().to_u32() })
+    t.add(.Call { name, at: from, off, n: args.len().to_u32() })
 }
 
 /// The operand of `try` and `catch`.
