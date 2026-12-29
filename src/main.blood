@@ -1,0 +1,59 @@
+namespace bjq
+
+/// Counts what reaches standard output, for telemetry, and passes everything on.
+priv layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+priv fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for b in std.os.args_bytes() { out.push(b.to_str() ?? return .None) }
+    .Some(out)
+}
+
+/// A constant label. Nothing from the command line reaches the log.
+priv fn label(c: Command) -> str {
+    match c { .Query => "query", .Edit => "edit", .Schema => "schema", .Torture => "torture", .Help => "help", .Version => "version" }
+}
+
+priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    provide { CountStdout(total) } {
+        try {
+            match o.command {
+                .Torture => torture(o.json)?,
+                .Help => { std.sys.Stdio.write_out(HELP)?; 0 },
+                .Version => { std.sys.Stdio.write_out("bjq-$VERSION\n")?; 0 },
+                .Schema => schema(o)?,
+                .Edit => edit(o)?,
+                _ => query(o)?,
+            }
+        } catch {
+            std.sys.IoError { path: _, kind } => {
+                if kind is .BrokenPipe { 141 } else { std.sys.Stdio.eprintln("bjq: error: Could not write the results: ${kind.message()}"); 5 }
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let .Some(args) = read_args() else { std.sys.Stdio.eprintln("bjq: error: an argument is not UTF-8 text"); return 2 }
+        let o = try { parse_args(args)? } catch {
+            Usage { why } => {
+                let span = btelemetry.begin("bjq", "query")
+                std.sys.Stdio.eprintln("bjq: error: $why\nUse bjq --help for the flags.")
+                btelemetry.finish_with_bytes(span, 0, 2)
+                return 2
+            },
+        }
+        let span = btelemetry.begin("bjq", label(o.command))
+        let total = std.sync.Atomic.new(0u64)
+        let code = act(o, total)
+        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
+        code
+    }
+}

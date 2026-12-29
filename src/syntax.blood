@@ -1,0 +1,606 @@
+namespace bjq
+
+// The filter language: text to a tree. The nodes lie in one vector and name each other by number.
+
+@derive(Copy, Eq)
+pub enum Op { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Copy, Eq)
+pub enum Fmt { Text, Json, Csv, Tsv, Html, Uri, Urid, Sh, Base64, Base64d }
+
+/// `NONE` stands for a missing part. `off` and `n` are a range of `Tree.kids`.
+@derive(Copy)
+pub enum Ast {
+    Same, Recurse,
+    Const { v: Val },
+    Index { of: u32, key: u32 },
+    Slice { of: u32, from: u32, to: u32 },
+    Each { of: u32 },
+    Try { body: u32, handler: u32 },
+    Interp { off: u32, n: u32 },
+    Format { of: u32, fmt: Fmt },
+    Collect { body: u32 },
+    Object { off: u32, n: u32 },
+    Neg { body: u32 },
+    Pipe { a: u32, b: u32 },
+    Comma { a: u32, b: u32 },
+    Math { op: Op, a: u32, b: u32 },
+    And { a: u32, b: u32 },
+    Or { a: u32, b: u32 },
+    Alt { a: u32, b: u32 },
+    Assign { a: u32, b: u32 },
+    Modify { a: u32, b: u32 },
+    Update { op: Op, a: u32, b: u32 },
+    AltUpdate { a: u32, b: u32 },
+    If { cond: u32, yes: u32, no: u32 },
+    Reduce { src: u32, pat: u32, init: u32, step: u32 },
+    Foreach { src: u32, pat: u32, init: u32, step: u32, out: u32 },
+    /// Several patterns are tried in turn (`?//`).
+    Bind { src: u32, off: u32, n: u32, body: u32 },
+    Var { name: u32 },
+    Label { name: u32, body: u32 },
+    Break { name: u32 },
+    Call { name: u32, off: u32, n: u32 },
+    /// A parameter is the number of its name times two, plus one when it is a `$value`.
+    Def { name: u32, off: u32, n: u32, body: u32, rest: u32 },
+}
+
+@derive(Copy)
+pub enum Pat {
+    Var { name: u32 },
+    Arr { off: u32, n: u32 },
+    /// Triples of variable name, key and pattern.
+    Obj { off: u32, n: u32 },
+}
+
+pub struct Tree { nodes: Vec<Ast> = [], kids: Vec<u32> = [], pats: Vec<Pat> = [], names: Vec<str> = [] }
+
+pub fn Tree.add(mut t: Tree, a: Ast) -> u32 { t.nodes.push(a); (t.nodes.len() - 1).to_u32() }
+
+fn Tree.list(mut t: Tree, items: Vec<u32>) -> u32 {
+    let off = t.kids.len().to_u32()
+    for x in items { t.kids.push(x) }
+    off
+}
+
+pub fn Tree.name(mut t: Tree, s: str) -> u32 {
+    for i in 0..t.names.len() { if t.names[i] == s { return i.to_u32() } }
+    t.names.push(s.clone())
+    (t.names.len() - 1).to_u32()
+}
+
+/// Why a filter is refused, and where in its text.
+pub struct BadFilter { at: u64, why: str }
+
+struct Parser { src: Vec<u8>, at: u64 = 0, depth: u32 = 0 }
+
+const WORDS: [str; 18] = ["def", "reduce", "foreach", "if", "then", "elif", "else", "end", "as", "try", "catch", "label", "import", "include", "and", "or", "__loc__", "module"]
+
+/// Parses `src` into `t` and returns the root.
+pub fn parse_filter(src: [u8], mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let p = Parser { src: src.to_vec() }
+    p.blank()
+    let root = if p.at >= p.src.len() { t.add(.Same) } else { p.pipe(mut t, mut h)? }
+    p.blank()
+    if p.at < p.src.len() { fail p.stray() }
+    root
+}
+
+fn Parser.bad(p: Parser, why: str) -> BadFilter { BadFilter { at: p.at, why: why.clone() } }
+
+fn Parser.stray(p: Parser) -> BadFilter {
+    if p.at >= p.src.len() { return p.bad("the filter ends too early") }
+    let s = p.src.view_of()
+    let to = p.at
+    while to < s.len && is_word(s[to]) { to += 1 }
+    if to == p.at { to += scalar_at(s, p.at).1 }
+    p.bad("unexpected '${std.text.from_utf8_lossy(s[p.at..std.num.min(to, s.len)])}'")
+}
+
+fn is_word_start(c: u8) -> bool { ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' }
+fn is_word(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+
+fn Parser.peek(p: Parser, ahead: u64) -> u8 { if p.at + ahead < p.src.len() { p.src[p.at + ahead] } else { 0 } }
+
+/// Skips white space and comments.
+fn Parser.blank(mut p: Parser) {
+    loop {
+        while p.at < p.src.len() && is_space(p.src[p.at]) { p.at += 1 }
+        if p.peek(0) != '#' { return }
+        while p.at < p.src.len() && p.src[p.at] != '\n' { p.at += if p.src[p.at] == '\\' { 2 } else { 1 } }
+    }
+}
+
+fn Parser.sees(p: Parser, s: str) -> bool { p.at + s.len() <= p.src.len() && std.bytes.eq(p.src.view_of()[p.at..p.at + s.len()], s) }
+
+fn Parser.eat(mut p: Parser, s: str) -> bool {
+    p.blank()
+    if !p.sees(s) { return false }
+    p.at += s.len()
+    true
+}
+
+fn Parser.sees_word(p: Parser, w: str) -> bool { p.sees(w) && !is_word(p.peek(w.len())) && !(p.peek(w.len()) == ':' && p.peek(w.len() + 1) == ':') }
+
+fn Parser.eat_word(mut p: Parser, w: str) -> bool {
+    p.blank()
+    if !p.sees_word(w) { return false }
+    p.at += w.len()
+    true
+}
+
+fn Parser.need(mut p: Parser, s: str) fails { BadFilter } {
+    if !p.eat(s) { fail p.expected(s) }
+}
+
+fn Parser.need_word(mut p: Parser, s: str) fails { BadFilter } {
+    if !p.eat_word(s) { fail p.expected(s) }
+}
+
+fn Parser.expected(p: Parser, s: str) -> BadFilter { BadFilter { at: p.at, why: "${p.stray().why}, '$s' is missing" } }
+
+/// A name, with `::` between its parts.
+fn Parser.word(mut p: Parser) -> str fails { BadFilter } {
+    if !is_word_start(p.peek(0)) { fail p.stray() }
+    let from = p.at
+    loop {
+        while is_word(p.peek(0)) { p.at += 1 }
+        if p.peek(0) == ':' && p.peek(1) == ':' && is_word_start(p.peek(2)) { p.at += 2 } else { break }
+    }
+    std.text.from_utf8_lossy(p.src.view_of()[from..p.at])
+}
+
+fn Parser.var_name(mut p: Parser, mut t: Tree) -> u32 fails { BadFilter } {
+    p.need("$$")?
+    p.blank()
+    let w = p.word()?
+    t.name(w)
+}
+
+// ---- Operators ----
+
+fn Parser.pipe(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    if p.depth > 2000 { fail p.bad("the filter is nested too deeply") }
+    p.depth += 1
+    let out = p.pipe_inner(mut t, mut h)?
+    p.depth -= 1
+    out
+}
+
+fn Parser.pipe_inner(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    if p.eat_word("def") { return p.def(mut t, mut h)? }
+    if p.eat_word("import") || p.eat_word("include") || p.eat_word("module") { fail p.bad("modules are not supported") }
+    let a = p.clause(mut t, mut h)?
+    while p.eat(",") { let b = p.clause(mut t, mut h)?; a = t.add(.Comma { a, b }) }
+    p.blank()
+    if p.peek(0) != '|' || p.peek(1) == '=' { return a }
+    p.at += 1
+    let b = p.pipe(mut t, mut h)?
+    t.add(.Pipe { a, b })
+}
+
+fn Parser.def(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    let w = p.word()?
+    let name = t.name(w)
+    let params: Vec<u32> = []
+    if p.eat("(") {
+        loop {
+            p.blank()
+            let dollar: u32 = if p.eat("$$") { 1 } else { 0 }
+            p.blank()
+            let q = p.word()?
+            params.push(t.name(q) * 2 + dollar)
+            if !p.eat(";") { break }
+        }
+        p.need(")")?
+    }
+    p.need(":")?
+    let body = p.pipe(mut t, mut h)?
+    p.need(";")?
+    p.blank()
+    // A file may hold only definitions.
+    let rest = if p.at >= p.src.len() { t.add(.Same) } else { p.pipe(mut t, mut h)? }
+    let off = t.list(params)
+    t.add(.Def { name, off, n: params.len().to_u32(), body, rest })
+}
+
+@derive(Copy)
+enum Link { Alt, Set, Modify, AltSet, SetMath { op: Op }, Or, And, Math { op: Op } }
+
+/// The operator at the cursor, how strongly it binds, and its length.
+fn Parser.link(mut p: Parser) -> Option<(Link, u8, u64)> {
+    p.blank()
+    let c = p.peek(0)
+    let set = p.peek(1) == '='
+    let math = match c { '+' => Op.Add, '-' => Op.Sub, '*' => Op.Mul, '/' => Op.Div, '%' => Op.Mod, _ => Op.Eq }
+    if c == '/' && p.peek(1) == '/' { return if p.peek(2) == '=' { .Some((.AltSet, 3, 3)) } else { .Some((.Alt, 2, 2)) } }
+    if c == '|' && set { return .Some((.Modify, 3, 2)) }
+    if math != Op.Eq { return if set { .Some((.SetMath { op: math }, 3, 2)) } else { .Some((.Math { op: math }, if math == Op.Add || math == Op.Sub { 7 } else { 8 }, 1)) } }
+    if c == '=' { return if set { .Some((.Math { op: .Eq }, 6, 2)) } else { .Some((.Set, 3, 1)) } }
+    if c == '!' && set { return .Some((.Math { op: .Ne }, 6, 2)) }
+    if c == '<' { return if set { .Some((.Math { op: .Le }, 6, 2)) } else { .Some((.Math { op: .Lt }, 6, 1)) } }
+    if c == '>' { return if set { .Some((.Math { op: .Ge }, 6, 2)) } else { .Some((.Math { op: .Gt }, 6, 1)) } }
+    if p.sees_word("or") { return .Some((.Or, 4, 2)) }
+    if p.sees_word("and") { return .Some((.And, 5, 3)) }
+    .None
+}
+
+/// Everything that binds at least as strongly as `level`.
+fn Parser.binary(mut p: Parser, level: u8, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let a = p.prefix(mut t, mut h)?
+    loop {
+        let .Some((link, strength, len)) = p.link() else { return a }
+        if strength < level { return a }
+        p.at += len
+        // `//` groups to the right, the others to the left.
+        let b = p.binary(if strength == 2 { 2 } else { strength + 1 }, mut t, mut h)?
+        a = t.add(match link {
+            .Alt => .Alt { a, b },
+            .Set => .Assign { a, b },
+            .Modify => .Modify { a, b },
+            .AltSet => .AltUpdate { a, b },
+            .SetMath { op } => .Update { op, a, b },
+            .Or => .Or { a, b },
+            .And => .And { a, b },
+            .Math { op } => .Math { op, a, b },
+        })
+        // Comparisons and assignments do not chain.
+        if strength == 3 || strength == 6 {
+            if p.link() is .Some(next) { if next.1 == strength { fail p.stray() } }
+        }
+    }
+}
+
+fn Parser.prefix(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    if p.sees_word("def") { return p.pipe(mut t, mut h)? }
+    if p.peek(0) == '-' {
+        p.at += 1
+        let body = p.prefix(mut t, mut h)?
+        return t.add(.Neg { body })
+    }
+    if p.eat_word("label") {
+        let name = p.var_name(mut t)?
+        p.need("|")?
+        let body = p.pipe(mut t, mut h)?
+        return t.add(.Label { name, body })
+    }
+    p.postfix(mut t, mut h)?
+}
+
+/// What stands between two commas: an expression, or `expression as $$x | rest`, where the rest goes on past commas.
+fn Parser.clause(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let a = p.binary(2, mut t, mut h)?
+    if !p.eat_word("as") { return a }
+    let pats: Vec<u32> = []
+    loop {
+        let q = p.pattern(mut t, mut h)?
+        pats.push(q)
+        if !p.eat("?//") { break }
+    }
+    p.need("|")?
+    let body = p.pipe(mut t, mut h)?
+    let off = t.list(pats)
+    t.add(.Bind { src: a, off, n: pats.len().to_u32(), body })
+}
+
+// ---- Terms ----
+
+fn Parser.postfix(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let a = p.term(mut t, mut h)?
+    loop {
+        p.blank()
+        let c = p.peek(0)
+        if c == '?' && !p.sees("?//") { p.at += 1; a = t.add(.Try { body: a, handler: NONE }); continue }
+        if c == '[' { a = p.bracket(a, mut t, mut h)?; continue }
+        if c != '.' || p.peek(1) == '.' { return a }
+        p.at += 1
+        p.blank()
+        if p.peek(0) == '[' { a = p.bracket(a, mut t, mut h)?; continue }
+        let key = p.field(mut t, mut h)?
+        a = t.add(.Index { of: a, key })
+    }
+}
+
+/// The name after a point: a word or a string.
+fn Parser.field(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    if p.peek(0) == '"' { return p.string(.Text, mut t, mut h)? }
+    let w = p.word()?
+    let v = h.str(w)
+    t.add(.Const { v })
+}
+
+/// `[]`, `[i]`, `[a:b]` after a term.
+fn Parser.bracket(mut p: Parser, of: u32, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.need("[")?
+    if p.eat("]") { return t.add(.Each { of }) }
+    if p.eat(":") {
+        let to = p.pipe(mut t, mut h)?
+        p.need("]")?
+        return t.add(.Slice { of, from: NONE, to })
+    }
+    let key = p.pipe(mut t, mut h)?
+    if p.eat(":") {
+        if p.eat("]") { return t.add(.Slice { of, from: key, to: NONE }) }
+        let to = p.pipe(mut t, mut h)?
+        p.need("]")?
+        return t.add(.Slice { of, from: key, to })
+    }
+    p.need("]")?
+    t.add(.Index { of, key })
+}
+
+fn Parser.term(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    let c = p.peek(0)
+    if c == '.' {
+        if p.peek(1) == '.' { p.at += 2; return t.add(.Recurse) }
+        if is_digit(p.peek(1)) { return p.number(mut t, mut h)? }
+        p.at += 1
+        let of = t.add(.Same)
+        p.blank()
+        if is_word_start(p.peek(0)) || p.peek(0) == '"' {
+            // `. as $x`, `. and`, `. then` are the value followed by a keyword, `.and` is a field.
+            if p.src[p.at - 1] != '.' && is_word_start(p.peek(0)) { return of }
+            let key = p.field(mut t, mut h)?
+            return t.add(.Index { of, key })
+        }
+        return of
+    }
+    if c == '"' { return p.string(.Text, mut t, mut h)? }
+    if is_digit(c) { return p.number(mut t, mut h)? }
+    if c == '(' {
+        p.at += 1
+        let a = p.pipe(mut t, mut h)?
+        p.need(")")?
+        return a
+    }
+    if c == '[' {
+        p.at += 1
+        if p.eat("]") { let v = h.array([]); return t.add(.Const { v }) }
+        let body = p.pipe(mut t, mut h)?
+        p.need("]")?
+        return t.add(.Collect { body })
+    }
+    if c == '{' { p.at += 1; return p.object(mut t, mut h)? }
+    if c == '@' { return p.format(mut t, mut h)? }
+    if c == '$' {
+        p.at += 1
+        p.blank()
+        if p.eat_word("__loc__") { return p.location(mut t, mut h) }
+        let w = p.word()?
+        let name = t.name(w)
+        return t.add(.Var { name })
+    }
+    if !is_word_start(c) { fail p.stray() }
+    p.keyword(mut t, mut h)?
+}
+
+fn Parser.location(p: Parser, mut t: Tree, mut h: Heap) -> u32 {
+    let line: f64 = 1.0
+    for c in p.src.view_of()[0..p.at] { if c == '\n' { line += 1.0 } }
+    let (file, top, key) = (h.str("file"), h.str("<top-level>"), h.str("line"))
+    let v = h.object_of([file, top, key, .Num { x: line }])
+    t.add(.Const { v })
+}
+
+fn Parser.number(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let from = p.at
+    while is_digit(p.peek(0)) || p.peek(0) == '.' { p.at += 1 }
+    if (p.peek(0) | 32) == 'e' && (is_digit(p.peek(1)) || ((p.peek(1) == '-' || p.peek(1) == '+') && is_digit(p.peek(2)))) {
+        p.at += 2
+        while is_digit(p.peek(0)) { p.at += 1 }
+    }
+    let v = h.number(p.src.view_of()[from..p.at]) ?? { p.at = from; fail p.stray() }
+    t.add(.Const { v })
+}
+
+fn Parser.format(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let from = p.at
+    p.at += 1
+    let w = p.word()?
+    let .Some(fmt) = format_named(w) else { p.at = from; fail p.bad("$w is not a valid format") }
+    p.blank()
+    if p.peek(0) == '"' { return p.string(fmt, mut t, mut h)? }
+    let of = t.add(.Same)
+    t.add(.Format { of, fmt })
+}
+
+pub fn format_named(w: str) -> Option<Fmt> {
+    match w {
+        "text" => .Some(.Text), "json" => .Some(.Json), "csv" => .Some(.Csv), "tsv" => .Some(.Tsv), "html" => .Some(.Html),
+        "uri" => .Some(.Uri), "urid" => .Some(.Urid), "sh" => .Some(.Sh), "base64" => .Some(.Base64), "base64d" => .Some(.Base64d),
+        _ => .None,
+    }
+}
+
+/// A string. `\( )` inside goes through `fmt`.
+fn Parser.string(mut p: Parser, fmt: Fmt, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let open = p.at
+    p.at += 1
+    let parts: Vec<u32> = []
+    let start = h.bytes.len()
+    loop {
+        let c = p.peek(0)
+        if p.at >= p.src.len() { p.at = open; fail p.bad("the string does not end") }
+        if c == '"' { p.at += 1; break }
+        if c != '\\' { h.bytes.push(c); p.at += 1; continue }
+        if p.peek(1) != '(' {
+            if p.at + 1 >= p.src.len() { p.at = open; fail p.bad("the string does not end") }
+            p.at = try { h.json_escape(p.src, p.at + 1)? } catch { BadJson { .. } => fail p.bad("invalid escape in a string") }
+            continue
+        }
+        p.at += 2
+        let text = h.str_tail(start)
+        parts.push(t.add(.Const { v: text }))
+        let of = p.pipe(mut t, mut h)?
+        p.need(")")?
+        parts.push(t.add(.Format { of, fmt }))
+        start = h.bytes.len()
+    }
+    let text = h.str_tail(start)
+    let tail = t.add(.Const { v: text })
+    if parts.len() == 0 { return tail }
+    parts.push(tail)
+    let off = t.list(parts)
+    t.add(.Interp { off, n: parts.len().to_u32() })
+}
+
+fn Parser.object(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let pairs: Vec<u32> = []
+    if p.eat("}") { let v = h.object(); return t.add(.Const { v }) }
+    loop {
+        p.blank()
+        if p.eat("}") { break }
+        let c = p.peek(0)
+        let key: u32 = NONE
+        let value: u32 = NONE
+        if c == '$' {
+            p.at += 1
+            if p.eat_word("__loc__") { value = p.location(mut t, mut h); let k = h.str("__loc__"); key = t.add(.Const { v: k }) } else {
+                let w = p.word()?
+                let name = t.name(w)
+                p.blank()
+                if p.peek(0) == ':' { key = t.add(.Var { name }) } else {
+                    let k = h.str(w)
+                    key = t.add(.Const { v: k })
+                    value = t.add(.Var { name })
+                }
+            }
+        } else if c == '(' {
+            p.at += 1
+            key = p.pipe(mut t, mut h)?
+            p.need(")")?
+            p.blank()
+            if p.peek(0) != ':' { fail p.expected(":") }
+        } else if c == '@' { key = p.format(mut t, mut h)? }
+        else if is_digit(c) { key = p.number(mut t, mut h)? }
+        else { key = p.field(mut t, mut h)? }
+        if value == NONE {
+            if p.eat(":") { value = p.object_value(mut t, mut h)? } else {
+                let of = t.add(.Same)
+                value = t.add(.Index { of, key })
+            }
+        }
+        pairs.push(key)
+        pairs.push(value)
+        if p.eat(",") { continue }
+        p.need("}")?
+        break
+    }
+    let off = t.list(pairs)
+    t.add(.Object { off, n: (pairs.len() / 2).to_u32() })
+}
+
+/// A value inside braces: a comma ends it, a pipe does not.
+fn Parser.object_value(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let a = p.binary(2, mut t, mut h)?
+    p.blank()
+    if p.peek(0) != '|' { return a }
+    p.at += 1
+    let b = p.object_value(mut t, mut h)?
+    t.add(.Pipe { a, b })
+}
+
+fn Parser.keyword(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let from = p.at
+    let w = p.word()?
+    match w {
+        "if" => return p.condition(mut t, mut h)?,
+        "try" => {
+            let body = p.tight(mut t, mut h)?
+            let handler = if p.eat_word("catch") { p.tight(mut t, mut h)? } else { NONE }
+            return t.add(.Try { body, handler })
+        },
+        "reduce" | "foreach" => {
+            let src = p.binary(2, mut t, mut h)?
+            p.need_word("as")?
+            let pat = p.pattern(mut t, mut h)?
+            p.need("(")?
+            let init = p.pipe(mut t, mut h)?
+            p.need(";")?
+            let step = p.pipe(mut t, mut h)?
+            if w == "reduce" { p.need(")")?; return t.add(.Reduce { src, pat, init, step }) }
+            let out = if p.eat(";") { p.pipe(mut t, mut h)? } else { NONE }
+            p.need(")")?
+            return t.add(.Foreach { src, pat, init, step, out })
+        },
+        "break" => { let name = p.var_name(mut t)?; return t.add(.Break { name }) },
+        "null" => return t.add(.Const { v: .Null }),
+        "true" => return t.add(.Const { v: .Bool { b: true } }),
+        "false" => return t.add(.Const { v: .Bool { b: false } }),
+        _ => (),
+    }
+    for r in WORDS { if r == w { p.at = from; fail p.stray() } }
+    let args: Vec<u32> = []
+    if p.eat("(") {
+        loop {
+            let a = p.pipe(mut t, mut h)?
+            args.push(a)
+            if !p.eat(";") { break }
+        }
+        p.need(")")?
+    }
+    let name = t.name(w)
+    let off = t.list(args)
+    t.add(.Call { name, off, n: args.len().to_u32() })
+}
+
+/// The operand of `try` and `catch`.
+fn Parser.tight(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    if p.peek(0) != '-' { return p.postfix(mut t, mut h)? }
+    p.at += 1
+    let body = p.tight(mut t, mut h)?
+    t.add(.Neg { body })
+}
+
+/// What follows `if` or `elif`.
+fn Parser.condition(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    let cond = p.pipe(mut t, mut h)?
+    p.need_word("then")?
+    let yes = p.pipe(mut t, mut h)?
+    let no: u32 = NONE
+    if p.eat_word("elif") { no = p.condition(mut t, mut h)? }
+    else if p.eat_word("else") { no = p.pipe(mut t, mut h)?; p.need_word("end")? }
+    else { no = t.add(.Same); p.need_word("end")? }
+    t.add(.If { cond, yes, no })
+}
+
+fn Parser.pattern(mut p: Parser, mut t: Tree, mut h: Heap) -> u32 fails { BadFilter } {
+    p.blank()
+    let c = p.peek(0)
+    let parts: Vec<u32> = []
+    let found: Pat = .Var { name: NONE }
+    if c == '$' { found = .Var { name: p.var_name(mut t)? } }
+    else if c == '[' {
+        p.at += 1
+        loop { let q = p.pattern(mut t, mut h)?; parts.push(q); if !p.eat(",") { break } }
+        p.need("]")?
+        found = .Arr { off: t.list(parts), n: parts.len().to_u32() }
+    } else if c == '{' {
+        p.at += 1
+        loop {
+            p.blank()
+            let name: u32 = NONE
+            let key: u32 = NONE
+            if p.peek(0) == '$' {
+                name = p.var_name(mut t)?
+                let k = h.str(t.names[name.to_u64()])
+                key = t.add(.Const { v: k })
+            } else if p.eat("(") { key = p.pipe(mut t, mut h)?; p.need(")")? }
+            else { key = p.field(mut t, mut h)? }
+            let inner = if p.eat(":") { p.pattern(mut t, mut h)? } else { NONE }
+            if name == NONE && inner == NONE { fail p.expected(":") }
+            parts.push(name)
+            parts.push(key)
+            parts.push(inner)
+            if !p.eat(",") { break }
+        }
+        p.need("}")?
+        found = .Obj { off: t.list(parts), n: (parts.len() / 3).to_u32() }
+    } else { fail p.stray() }
+    t.pats.push(found)
+    (t.pats.len() - 1).to_u32()
+}

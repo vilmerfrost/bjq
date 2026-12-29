@@ -1,0 +1,450 @@
+namespace bjq
+
+// Changes to the text of a YAML file, line by line, so that comments and layout stay. This knows the usual
+// block style. What it does not understand is no danger: the caller reads the new text again and refuses it
+// when it does not say what the filter said.
+
+struct YamlText {
+    lines: Vec<str>, crlf: bool,
+    /// Columns of one level, and whether lists stand right below their key without indentation.
+    step: u64 = 2, flush: bool = false,
+    /// Containers that were written anew as a whole. Later changes inside of them are done with that.
+    done: Vec<u32> = [],
+}
+
+/// Where a value is written: from column `col` of line `first` up to line `end`. `outer` is the column of the
+/// map or list that holds it.
+@derive(Copy)
+struct Spot { first: u64, col: u64, end: u64, outer: u64, item: bool = false, root: bool = false }
+
+/// `Within` is a value in `{ }` or `[ ]`: the first `depth` steps lead to the outermost of them.
+@derive(Copy)
+enum Found { At { spot: Spot }, Within { depth: u64 }, Nowhere { depth: u64 } }
+
+fn piece(s: [u8], from: u64, to: u64) -> str {
+    let end = std.num.min(to, s.len)
+    if from >= end { "" } else { std.text.from_utf8_lossy(s[from..end]) }
+}
+
+fn pad(n: u64) -> str { let out = ""; for _ in 0..n { out.push(" ") }; out }
+
+fn indent_of(s: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < s.len && s[n] == ' ' { n += 1 }
+    n
+}
+
+/// Whether a line has no content from `col` on.
+fn is_bare(s: [u8], col: u64) -> bool {
+    let i = col
+    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    i >= s.len || s[i] == '#'
+}
+
+fn is_dash(s: [u8], col: u64) -> bool { col < s.len && s[col] == '-' && (col + 1 == s.len || s[col + 1] == ' ') }
+fn is_marker(s: [u8]) -> bool { s.len >= 3 && (std.bytes.eq(s[0..3], "---") || std.bytes.eq(s[0..3], "...")) && (s.len == 3 || s[3] == ' ') }
+
+fn YamlText.of(text: str) -> YamlText {
+    let crlf = text.contains("\r\n")
+    let lines: Vec<str> = []
+    let b = std.bytes.of_str(text)
+    let from: u64 = 0
+    while from <= b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), '\n')
+        let end = if crlf && to > from && b[to - 1] == '\r' { to - 1 } else { to }
+        lines.push(piece(b, from, end))
+        from = to + 1
+    }
+    let y = YamlText { lines: move lines, crlf }
+    y.learn()
+    y
+}
+
+/// Takes the indentation from the first nested map and the first list below a key.
+fn YamlText.learn(mut y: YamlText) {
+    let (deep, list) = (false, false)
+    let above: Option<u64> = .None
+    for i in 0..y.lines.len() {
+        let s = std.bytes.of_str(y.lines[i])
+        if is_bare(s, 0) { continue }
+        let n = indent_of(s)
+        if above is .Some(m) {
+            if is_dash(s, n) { if !list { list = true; y.flush = n == m } } else if n > m && !deep { deep = true; y.step = n - m }
+        }
+        above = if y.lines[i].ends_with(":") && !is_dash(s, n) { .Some(n) } else { .None }
+    }
+}
+
+fn YamlText.join(y: YamlText) -> str {
+    let out = ""
+    for i in 0..y.lines.len() { if i > 0 { out.push(if y.crlf { "\r\n" } else { "\n" }) }; out.push(y.lines[i]) }
+    out
+}
+
+/// The lines of document number `which`.
+fn YamlText.document(y: YamlText, which: u64) -> Spot {
+    let from: u64 = 0
+    let col: u64 = 0
+    let seen: u64 = 0
+    let content = false
+    for i in 0..y.lines.len() {
+        let s = std.bytes.of_str(y.lines[i])
+        if is_marker(s) {
+            if content {
+                if seen == which { return Spot { first: from, col, end: i, outer: 0, root: true } }
+                seen += 1
+            }
+            content = s[0] == '-'
+            // A value may stand on the line of its marker.
+            let same_line = content && !is_bare(s, 3)
+            from = if same_line { i } else { i + 1 }
+            col = if same_line { 4 } else { 0 }
+        } else if !is_bare(s, 0) && s[0] != '%' { content = true }
+    }
+    Spot { first: from, col, end: y.lines.len(), outer: 0, root: true }
+}
+
+/// The first content of a value, behind its anchor and tag.
+fn YamlText.content(y: YamlText, s: Spot) -> Option<(u64, u64)> {
+    let (line, col) = (s.first, s.col)
+    while line < s.end {
+        let t = std.bytes.of_str(y.lines[line])
+        while col < t.len() && t[col] == ' ' { col += 1 }
+        if col >= t.len() || t[col] == '#' { line += 1; col = 0; continue }
+        if t[col] == '&' || t[col] == '!' { while col < t.len() && t[col] != ' ' { col += 1 }; continue }
+        return .Some((line, col))
+    }
+    .None
+}
+
+/// The key that starts at `col` and the column behind its colon.
+fn key_at(s: [u8], col: u64) -> Option<(str, u64)> {
+    let i = col
+    let name = ""
+    if s[col] == '"' {
+        let h = Heap.new()
+        let v = try { h.read_json(s, mut i, true)? } catch { BadJson { .. } => return .None }
+        name = h.as_text(v)
+    } else if s[col] == '\'' {
+        i += 1
+        let raw: Vec<u8> = []
+        loop {
+            if i >= s.len { return .None }
+            if s[i] == '\'' { if i + 1 < s.len && s[i + 1] == '\'' { i += 1 } else { i += 1; break } }
+            raw.push(s[i])
+            i += 1
+        }
+        name = std.text.from_utf8_lossy(raw)
+    } else {
+        while i < s.len && !(s[i] == ':' && (i + 1 == s.len || s[i + 1] == ' ')) {
+            if s[i] == '#' && i > col && s[i - 1] == ' ' { return .None }
+            i += 1
+        }
+        let end = i
+        while end > col && s[end - 1] == ' ' { end -= 1 }
+        name = piece(s, col, end)
+    }
+    while i < s.len && s[i] == ' ' { i += 1 }
+    if i >= s.len || s[i] != ':' { return .None }
+    .Some((name, i + 1))
+}
+
+/// The entries of the block map or list that starts at (`line`, `col`): the line where each starts.
+fn YamlText.entries(y: YamlText, line: u64, col: u64, end: u64, list: bool) -> Vec<u64> {
+    let out: Vec<u64> = [line]
+    for i in line + 1..end {
+        let s = std.bytes.of_str(y.lines[i])
+        if is_bare(s, 0) || indent_of(s) != col { continue }
+        if is_dash(s, col) == list { out.push(i) }
+    }
+    out
+}
+
+/// The end without the empty lines and the comments that follow an entry at column `col`.
+fn YamlText.trim(y: YamlText, first: u64, end: u64, col: u64) -> u64 {
+    let e = end
+    while e > first + 1 {
+        let s = std.bytes.of_str(y.lines[e - 1])
+        if !is_bare(s, 0) || (indent_of(s) > col && indent_of(s) < s.len()) { break }
+        e -= 1
+    }
+    e
+}
+
+fn YamlText.locate(y: YamlText, root: Spot, path: Vec<Step>) -> Found {
+    let spot = root
+    for depth in 0..path.len() {
+        let .Some((line, col)) = y.content(spot) else { return .Nowhere { depth } }
+        let s = std.bytes.of_str(y.lines[line])
+        if s[col] == '{' || s[col] == '[' { return .Within { depth } }
+        let list = is_dash(s, col)
+        let starts = y.entries(line, col, spot.end, list)
+        let found: Option<Spot> = .None
+        for k in 0..starts.len() {
+            let first = starts[k]
+            let next = if k + 1 < starts.len() { starts[k + 1] } else { spot.end }
+            match path[depth] {
+                .At { i } => if list && i == k { found = .Some(Spot { first, col: col + 1, end: y.trim(first, next, col), outer: col, item: true }) },
+                .Key { name } => if !list {
+                    if key_at(std.bytes.of_str(y.lines[first]), col) is .Some(key) {
+                        if key.0 == name { found = .Some(Spot { first, col: key.1, end: y.trim(first, next, col), outer: col }) }
+                    }
+                },
+            }
+        }
+        if found is .Some(f) { spot = f } else { return .Nowhere { depth } }
+    }
+    .At { spot }
+}
+
+fn YamlText.replace(mut y: YamlText, from: u64, to: u64, new: Vec<str>) {
+    let out: Vec<str> = []
+    for i in 0..from { out.push(y.lines[i].clone()) }
+    for s in new { out.push(s.clone()) }
+    for i in to..y.lines.len() { out.push(y.lines[i].clone()) }
+    y.lines = out
+}
+
+// ---- Writing values ----
+
+/// Whether the text can stand without quotes and is still read as text, also by readers of YAML 1.1.
+fn is_plain(text: str, flow: bool) -> bool {
+    let s = std.bytes.of_str(text)
+    let n = s.len()
+    if n == 0 { return false }
+    if s[n - 1] == ' ' || s[n - 1] == ':' { return false }
+    if !(is_word(s[0]) || s[0] >= 128 || s[0] == '/' || s[0] == '.' || s[0] == '$' || s[0] == '(' || (s[0] == '~' && n > 1 && s[1] == '/')) { return false }
+    let letters = false
+    for i in 0..n {
+        let c = s[i]
+        if c < 32 || c == 127 { return false }
+        if is_word_start(c) || c >= 128 { letters = true }
+        if c == ':' && s[i + 1] == ' ' { return false }
+        if c == '#' && s[i - 1] == ' ' { return false }
+        if flow && (c == ',' || c == '[' || c == ']' || c == '{' || c == '}') { return false }
+    }
+    if is_digit(s[0]) && (!letters || (n > 4 && s[4] == '-')) { return false }
+    match std.text.ascii_lower_str(text) { "yes" | "no" | "on" | "off" | "true" | "false" | "null" => return false, _ => () }
+    let doc = try { yaml.parse(text)? } catch { yaml.Error { .. } => return false }
+    let .Some(root) = doc.root_id() else { return false }
+    doc.kind(root) is .Scalar && !doc.is_null(root) && doc.as_bool(root).is_none() && doc.as_f64(root).is_none() && doc.as_i64(root).is_none()
+}
+
+/// A text on one line. `quote` is the quote that stood there before, or 0.
+fn yaml_string(text: str, flow: bool, quote: u8) -> str {
+    let simple = true
+    for c in std.bytes.of_str(text) { if c < 32 || c == 127 || c == '\'' { simple = false } }
+    if quote == '\'' && simple { return "'$text'" }
+    if quote != '"' && is_plain(text, flow) { return text.clone() }
+    let out: Vec<u8> = []
+    push_quoted(mut out, std.bytes.of_str(text), false)
+    std.text.from_utf8_lossy(out)
+}
+
+fn Heap.yaml_inline(mut h: Heap, v: Val, flow: bool, quote: u8) -> str {
+    match v {
+        .Str { .. } => yaml_string(h.as_text(v), flow, quote),
+        .Num { .. } | .Lit { .. } => {
+            let x = h.num(v)
+            if x.is_nan() { ".nan" } else if x.is_infinite() { if x > 0.0 { ".inf" } else { "-.inf" } } else { h.show(v) }
+        },
+        .Arr { .. } => {
+            let out = "["
+            for i in 0..h.len(v) { if i > 0 { out.push(", ") }; let x = h.at(v, i); out.push(h.yaml_inline(x, true, 0)) }
+            out.push("]")
+            out
+        },
+        .Obj { .. } => {
+            let out = "{"
+            for i in 0..h.len(v) {
+                let (k, x) = h.entry(v, i)
+                if i > 0 { out.push(", ") }
+                out.push(yaml_string(h.as_text(k), true, 0))
+                out.push(": ")
+                out.push(h.yaml_inline(x, true, 0))
+            }
+            out.push("}")
+            out
+        },
+        _ => h.show(v),
+    }
+}
+
+/// The lines of a text with line ends as a `|` block, or none when it does not fit one.
+fn literal(text: str, indent: u64) -> Option<Vec<str>> {
+    let s = std.bytes.of_str(text)
+    if !text.contains("\n") { return .None }
+    if s[0] == ' ' || s[0] == '\n' || text.ends_with("\n\n") { return .None }
+    for c in s { if (c < 32 && c != '\n' && c != '\t') || c == 127 { return .None } }
+    let out: Vec<str> = [if text.ends_with("\n") { "|" } else { "|-" }]
+    let from: u64 = 0
+    while from < s.len() {
+        let to = std.bytes.find_byte(s, from, s.len(), '\n')
+        out.push(if to == from { "" } else { "${pad(indent)}${piece(s, from, to)}" })
+        from = to + 1
+    }
+    .Some(out)
+}
+
+fn Heap.is_block(h: Heap, v: Val) -> bool { v is .Arr { .. } | .Obj { .. } && h.len(v) > 0 }
+
+/// The lines for `v` behind `head`, which is a key with its colon or a dash, in a collection at column `outer`.
+fn Heap.yaml_after(mut h: Heap, head: str, v: Val, outer: u64, item: bool, quote: u8, y: YamlText) -> Vec<str> {
+    if h.is_block(v) {
+        if item {
+            let lines = h.yaml_block(v, outer + 2, y)
+            let first = std.bytes.of_str(lines[0])
+            lines[0] = "$head ${piece(first, outer + 2, first.len())}"
+            return lines
+        }
+        let out: Vec<str> = [head.clone()]
+        let deeper: u64 = if v is .Arr { .. } && y.flush { 0 } else { y.step }
+        for s in h.yaml_block(v, outer + deeper, y) { out.push(s.clone()) }
+        return out
+    }
+    if v is .Str { .. } && quote == 0 {
+        let deeper: u64 = if item { 2 } else { y.step }
+        if literal(h.as_text(v), outer + deeper) is .Some(found) {
+            let lines = found
+            lines[0] = "$head ${lines[0]}"
+            return lines
+        }
+    }
+    ["$head ${h.yaml_inline(v, false, quote)}"]
+}
+
+/// A map or a list that is not empty, at column `at`.
+fn Heap.yaml_block(mut h: Heap, v: Val, at: u64, y: YamlText) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.len(v) {
+        let lines = if v is .Obj { .. } {
+            let (k, x) = h.entry(v, i)
+            h.yaml_after("${pad(at)}${yaml_string(h.as_text(k), false, 0)}:", x, at, false, 0, y)
+        } else {
+            let x = h.at(v, i)
+            h.yaml_after("${pad(at)}-", x, at, true, 0, y)
+        }
+        for s in lines { out.push(s.clone()) }
+    }
+    out
+}
+
+/// The comment behind a value that stands on one line, with the white space before it.
+fn comment_of(s: [u8], col: u64) -> str {
+    let quote: u8 = 0
+    for i in std.num.max(col, 1)..s.len {
+        let c = s[i]
+        if quote != 0 { if c == quote && !(quote == '"' && s[i - 1] == '\\') { quote = 0 }; continue }
+        if (c == '"' || c == '\'') && (s[i - 1] == ' ' || s[i - 1] == '[' || s[i - 1] == '{') { quote = c }
+        if c == '#' && s[i - 1] == ' ' {
+            let from = i
+            while from > col && s[from - 1] == ' ' { from -= 1 }
+            return piece(s, from, s.len)
+        }
+    }
+    ""
+}
+
+/// Writes `v` where another value stands.
+fn Heap.yaml_set(mut h: Heap, mut y: YamlText, s: Spot, v: Val) {
+    let content = y.content(s)
+    if s.root {
+        let (first, col) = content ?? (s.first, 0)
+        let keep = if content.is_some() { piece(std.bytes.of_str(y.lines[first]), 0, col) } else { "" }
+        let end = std.num.max(y.trim(first, s.end, 0), std.num.min(first + 1, s.end))
+        let lines: Vec<str> = []
+        if h.is_block(v) { lines = h.yaml_block(v, 0, y) } else { lines.push("$keep${h.yaml_inline(v, false, 0)}") }
+        y.replace(first, end, lines)
+        return
+    }
+    let line = y.lines[s.first].clone()
+    let head = piece(std.bytes.of_str(line), 0, s.col)
+    let old: u8 = 0
+    if content is .Some(c) { old = std.bytes.of_str(y.lines[c.0])[c.1] }
+    let one_line = s.end == s.first + 1
+    let note = if one_line || h.is_block(v) { comment_of(std.bytes.of_str(line), s.col) } else { "" }
+    if (old == '[' || old == '{') && h.is_block(v) && one_line { y.replace(s.first, s.end, ["$head ${h.yaml_inline(v, true, 0)}$note"]); return }
+    let lines = h.yaml_after(head, v, s.outer, s.item, if old == '"' || old == '\'' { old } else { 0 }, y)
+    if lines.len() == 1 || !s.item { lines[0] = "${lines[0]}$note" }
+    y.replace(s.first, s.end, lines)
+}
+
+/// Takes the entry at `s` out. When it shares its line with the dash of a list, the next entry moves up.
+fn YamlText.remove(mut y: YamlText, s: Spot) {
+    let line = y.lines[s.first].clone()
+    let next = s.end
+    if indent_of(std.bytes.of_str(line)) != s.outer {
+        while next < y.lines.len() && is_bare(std.bytes.of_str(y.lines[next]), 0) { next += 1 }
+    }
+    if indent_of(std.bytes.of_str(line)) == s.outer || next >= y.lines.len() { y.replace(s.first, s.end, []); return }
+    let below = y.lines[next].clone()
+    let new: Vec<str> = ["${piece(std.bytes.of_str(line), 0, s.outer)}${piece(std.bytes.of_str(below), s.outer, below.len())}"]
+    for i in s.end..next { new.push(y.lines[i].clone()) }
+    y.replace(s.first, next + 1, new)
+}
+
+fn front(path: Vec<Step>, n: u64) -> Vec<Step> { let out = copy_path(path); out.truncate(n); out }
+
+fn lost(path: Vec<Step>) -> NoEdit { NoEdit { why: "${path_text(path)} is not written where it is used, as with an alias or a merge" } }
+
+fn Heap.yaml_change(mut h: Heap, mut y: YamlText, which: u64, c: Change) fails { NoEdit } {
+    if c.is_done(y.done) { return }
+    let root = y.document(which)
+    match y.locate(root, c.path) {
+        .Within { depth } => h.yaml_whole(mut y, root, c, depth)?,
+        .At { spot } => match c.what {
+            .Set { v, .. } => h.yaml_set(mut y, spot, v),
+            .Del => y.remove(spot),
+            .Insert { at, v } => h.yaml_insert(mut y, root, spot, c, at, v)?,
+        },
+        .Nowhere { depth } => {
+            let .Set { v, .. } = c.what else { fail lost(c.path) }
+            // Only the last step may be new.
+            if depth + 1 == c.path.len() { h.yaml_add(mut y, root, c, v)? } else { h.yaml_whole(mut y, root, c, depth)? }
+        },
+    }
+}
+
+/// Adds the last key of the path at the end of its map.
+fn Heap.yaml_add(mut h: Heap, mut y: YamlText, root: Spot, c: Change, v: Val) fails { NoEdit } {
+    let above = c.path.len() - 1
+    let .At { spot } = y.locate(root, front(c.path, above)) else { fail lost(c.path) }
+    let .Key { name } = c.path[above] else { fail lost(c.path) }
+    let .Some((line, col)) = y.content(spot) else { return h.yaml_whole(mut y, root, c, above)? }
+    let s = std.bytes.of_str(y.lines[line])
+    if s[col] == '{' || is_dash(s, col) || key_at(s, col).is_none() { return h.yaml_whole(mut y, root, c, above)? }
+    let end = y.trim(line, spot.end, col)
+    let lines = h.yaml_after("${pad(col)}${yaml_string(name, false, 0)}:", v, col, false, 0, y)
+    y.replace(end, end, lines)
+}
+
+/// Puts `v` in front of element `at` of the list at `spot`, or behind its last one.
+fn Heap.yaml_insert(mut h: Heap, mut y: YamlText, root: Spot, spot: Spot, c: Change, at: u64, v: Val) fails { NoEdit } {
+    let .Some((line, col)) = y.content(spot) else { fail lost(c.path) }
+    let s = std.bytes.of_str(y.lines[line])
+    if s[col] == '[' { return h.yaml_whole(mut y, root, c, c.path.len())? }
+    if !is_dash(s, col) { fail lost(c.path) }
+    let starts = y.entries(line, col, spot.end, true)
+    if at == 0 && indent_of(s) != col { return h.yaml_whole(mut y, root, c, c.path.len())? }
+    let place = if at < starts.len() { starts[at] } else { y.trim(line, spot.end, col) }
+    let lines = h.yaml_after("${pad(col)}-", v, col, true, 0, y)
+    y.replace(place, place, lines)
+}
+
+/// Writes the container after `depth` steps of the path anew.
+fn Heap.yaml_whole(mut h: Heap, mut y: YamlText, root: Spot, c: Change, depth: u64) fails { NoEdit } {
+    let .At { spot } = y.locate(root, front(c.path, depth)) else { fail lost(c.path) }
+    h.yaml_set(mut y, spot, c.around[depth].v)
+    y.done.push(c.around[depth].id)
+}
+
+/// The text after the changes that lead from each document of `old` to the same one of `new`.
+pub fn Heap.edit_yaml(mut h: Heap, text: str, old: Vec<Val>, new: Vec<Val>) -> str fails { NoEdit } {
+    let y = YamlText.of(text)
+    for back in 1..=old.len() {
+        let which = old.len() - back
+        y.done.clear()
+        for c in h.changes(old[which], new[which]) { h.yaml_change(mut y, which, c)? }
+    }
+    y.join()
+}

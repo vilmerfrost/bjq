@@ -1,0 +1,592 @@
+namespace bjq
+
+// The tree to code for the machine. Every expression takes the value on top of the stack and leaves its
+// result there. A generator leaves a fork behind, and going back to the fork gives the next result.
+
+/// What the host has to do for a filter.
+@derive(Copy, Eq)
+pub enum Need { Input, Inputs, Debug, Stderr, Now, FileName, LineNumber, Env, Halt, HaltError }
+
+@derive(Copy)
+pub enum Code {
+    Dup, Drop,
+    /// `Down` and `Up` surround code whose paths do not count, such as an index or an operand.
+    Down, Up,
+    /// The result goes below the input: `[x, in]` becomes `[in, x]`.
+    Under,
+    Const { v: Val },
+    Field { key: Val }, Index, SliceKey, Each, GetPath,
+    Fork { to: u32 }, Jump { to: u32 }, Unless { to: u32 }, Back,
+    Try { to: u32 }, TryEnd,
+    /// `Alt` goes to `to` when the left side ends, `AltSome` marks that it gave a value.
+    Alt { to: u32, at: u32 }, AltSome { at: u32 }, AltRest { at: u32 },
+    /// A failed pattern goes to `to` with the input it had.
+    Else { to: u32 },
+    Store { at: u32 }, Load { up: u32, at: u32 }, Take { at: u32 }, Clear { at: u32 },
+    List { at: u32 }, Add { at: u32 },
+    Braces, Insert,
+    Math { op: Op }, MathWith { op: Op, v: Val }, Neg,
+    Interp { n: u32 }, Format { fmt: Fmt },
+    Native { f: Nat, n: u32 },
+    Call { f: u32, up: u32, off: u32, n: u32 }, Param { up: u32, at: u32 }, Ret,
+    PathStart, PathEnd,
+    Label { at: u32 }, Break { up: u32, at: u32 }, Cut { at: u32 },
+    Range,
+    Ask { what: Need },
+    Emit,
+}
+
+@derive(Copy)
+pub struct Func { entry: u32, vars: u32 = 0 }
+
+/// An argument of a call: code with the frame it runs in, or a parameter passed on.
+@derive(Copy)
+pub enum Arg { New { f: u32, up: u32 }, Pass { up: u32, at: u32 } }
+
+pub struct Program { code: Vec<Code> = [], funcs: Vec<Func> = [], args: Vec<Arg> = [] }
+
+@derive(Copy)
+enum Kind { Var, Param, Func, Label, Global { v: Val } }
+
+@derive(Copy)
+struct Known { kind: Kind, name: u32, arity: u32 = 0, at: u32 = 0, level: u32 = 0 }
+
+struct Compiler {
+    tree: Tree, prog: Program = Program {}, known: Vec<Known> = [], level: u32 = 0, vars: u32 = 0,
+    /// Definitions of the prelude that the filter uses.
+    lib: Map<str, u32> = Map.new(),
+}
+
+/// `globals` are the names and values of `--arg` and its kin.
+pub fn compile(src: [u8], globals: Vec<(str, Val)>, mut h: Heap) -> Program fails { BadFilter } {
+    let tree = Tree {}
+    let root = parse_filter(src, mut tree, mut h)?
+    let c = Compiler { tree: move tree }
+    for (name, v) in globals { let id = c.tree.name(name); c.known.push(Known { kind: .Global { v }, name: id }) }
+    // Instruction 0 is where the machine goes when there is no result.
+    let _ = c.emit(.Back)
+    c.prog.funcs.push(Func { entry: 1 })
+    c.expr(root, mut h)?
+    let _ = c.emit(.Emit)
+    c.prog.funcs[0].vars = c.vars
+    let Compiler { prog, .. } = move c
+    prog
+}
+
+fn unknown(why: str) -> BadFilter { BadFilter { at: std.u64.MAX, why: why.clone() } }
+
+fn Compiler.here(c: Compiler) -> u32 { c.prog.code.len().to_u32() }
+fn Compiler.emit(mut c: Compiler, op: Code) -> u32 { c.prog.code.push(op); c.here() - 1 }
+
+/// Points the jump at `op` to the next instruction.
+fn Compiler.land(mut c: Compiler, op: u32) {
+    let to = c.here()
+    c.prog.code[op.to_u64()] = match c.prog.code[op.to_u64()] {
+        .Fork { .. } => .Fork { to },
+        .Jump { .. } => .Jump { to },
+        .Unless { .. } => .Unless { to },
+        .Try { .. } => .Try { to },
+        .Alt { at, .. } => .Alt { to, at },
+        .Else { .. } => .Else { to },
+        other => other,
+    }
+}
+
+fn Compiler.slot(mut c: Compiler) -> u32 { c.vars += 1; c.vars - 1 }
+
+/// Runs `n` on a copy of the input and puts the result below the input.
+fn Compiler.under(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
+    c.aside(n, mut h)?
+    let _ = c.emit(.Under)
+}
+
+/// Runs `n` on a copy of the input and leaves the result on top of the input.
+fn Compiler.aside(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
+    let _ = c.emit(.Dup)
+    let _ = c.emit(.Down)
+    if n == NONE { let _ = c.emit(.Const { v: .Null }) } else { c.expr(n, mut h)? }
+    let _ = c.emit(.Up)
+}
+
+fn Compiler.constant(c: Compiler, n: u32) -> Option<Val> {
+    if n == NONE { return .None }
+    match c.tree.nodes[n.to_u64()] { .Const { v } => .Some(v), _ => .None }
+}
+
+fn Compiler.expr(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
+    match c.tree.nodes[n.to_u64()] {
+        .Same => (),
+        .Recurse => c.call_named("recurse", [], mut h)?,
+        .Const { v } => { let _ = c.emit(.Const { v }) },
+        .Index { of, key } => {
+            if c.constant(key) is .Some(k) { c.expr(of, mut h)?; let _ = c.emit(.Field { key: k }); return }
+            c.under(key, mut h)?
+            c.expr(of, mut h)?
+            let _ = c.emit(.Index)
+        },
+        .Slice { of, from, to } => {
+            c.under(from, mut h)?
+            c.under(to, mut h)?
+            let _ = c.emit(.SliceKey)
+            c.expr(of, mut h)?
+            let _ = c.emit(.Index)
+        },
+        .Each { of } => { c.expr(of, mut h)?; let _ = c.emit(.Each) },
+        .Try { body, handler } => {
+            let start = c.emit(.Try { to: 0 })
+            c.expr(body, mut h)?
+            let _ = c.emit(.TryEnd)
+            let done = c.emit(.Jump { to: 0 })
+            c.land(start)
+            if handler == NONE { let _ = c.emit(.Back) } else { c.expr(handler, mut h)? }
+            c.land(done)
+        },
+        .Interp { off, n: count } => {
+            for back in 1..=count { let part = c.tree.kids[(off + count - back).to_u64()]; c.under(part, mut h)? }
+            let _ = c.emit(.Interp { n: count })
+        },
+        .Format { of, fmt } => { c.expr(of, mut h)?; let _ = c.emit(.Format { fmt }) },
+        .Collect { body } => c.collect(body, mut h)?,
+        .Object { off, n: count } => {
+            let _ = c.emit(.Braces)
+            for i in 0..count {
+                let (k, v) = (c.tree.kids[(off + i * 2).to_u64()], c.tree.kids[(off + i * 2 + 1).to_u64()])
+                c.under(k, mut h)?
+                c.under(v, mut h)?
+                let _ = c.emit(.Insert)
+            }
+            let _ = c.emit(.Drop)
+        },
+        .Neg { body } => { let _ = c.emit(.Down); c.expr(body, mut h)?; let _ = c.emit(.Up); let _ = c.emit(.Neg) },
+        .Pipe { a, b } => { c.expr(a, mut h)?; c.expr(b, mut h)? },
+        .Comma { a, b } => {
+            let fork = c.emit(.Fork { to: 0 })
+            c.expr(a, mut h)?
+            let done = c.emit(.Jump { to: 0 })
+            c.land(fork)
+            c.expr(b, mut h)?
+            c.land(done)
+        },
+        .Math { op, a, b } => {
+            if c.constant(b) is .Some(v) {
+                let _ = c.emit(.Down)
+                c.expr(a, mut h)?
+                let _ = c.emit(.Up)
+                let _ = c.emit(.MathWith { op, v })
+                return
+            }
+            c.under(b, mut h)?
+            let _ = c.emit(.Down)
+            c.expr(a, mut h)?
+            let _ = c.emit(.Up)
+            let _ = c.emit(.Math { op })
+        },
+        .And { a, b } => {
+            c.under(a, mut h)?
+            let first = c.emit(.Unless { to: 0 })
+            c.under(b, mut h)?
+            let second = c.emit(.Unless { to: 0 })
+            c.answer([first, second])
+        },
+        .Or { a, b } => {
+            c.under(a, mut h)?
+            let first = c.emit(.Unless { to: 0 })
+            let _ = c.emit(.Const { v: .Bool { b: true } })
+            let done = c.emit(.Jump { to: 0 })
+            c.land(first)
+            c.under(b, mut h)?
+            let second = c.emit(.Unless { to: 0 })
+            c.answer([second])
+            c.land(done)
+        },
+        .Alt { a, b } => {
+            let at = c.slot()
+            let start = c.emit(.Alt { to: 0, at })
+            c.expr(a, mut h)?
+            let _ = c.emit(.AltSome { at })
+            let done = c.emit(.Jump { to: 0 })
+            c.land(start)
+            let _ = c.emit(.AltRest { at })
+            c.expr(b, mut h)?
+            c.land(done)
+        },
+        .Assign { a, b } => c.call_named("_assign", [a, b], mut h)?,
+        .Modify { a, b } => c.call_named("_modify", [a, b], mut h)?,
+        .Update { op, a, b } => c.update(a, b, .Some(op), mut h)?,
+        .AltUpdate { a, b } => c.update(a, b, .None, mut h)?,
+        .If { cond, yes, no } => {
+            c.under(cond, mut h)?
+            let other = c.emit(.Unless { to: 0 })
+            c.expr(yes, mut h)?
+            let done = c.emit(.Jump { to: 0 })
+            c.land(other)
+            c.expr(no, mut h)?
+            c.land(done)
+        },
+        .Var { name } => c.variable(name)?,
+        .Label { name, body } => {
+            let at = c.slot()
+            let _ = c.emit(.Label { at })
+            c.known.push(Known { kind: .Label, name, at, level: c.level })
+            c.expr(body, mut h)?
+            c.forget(1)
+        },
+        .Break { name } => {
+            let .Some(k) = c.lookup(name, NONE) else { fail unknown("the label $$${c.tree.names[name.to_u64()]} is not defined") }
+            let _ = c.emit(.Break { up: c.level - k.level, at: k.at })
+        },
+        .Call { name, off, n: count } => c.call(name, off, count, mut h)?,
+        _ => c.binding(n, mut h)?,
+    }
+}
+
+/// True, or false for those who jump here.
+fn Compiler.answer(mut c: Compiler, no: [u32]) {
+    let _ = c.emit(.Const { v: .Bool { b: true } })
+    let done = c.emit(.Jump { to: 0 })
+    for op in no { c.land(op) }
+    let _ = c.emit(.Const { v: .Bool { b: false } })
+    c.land(done)
+}
+
+fn Compiler.collect(mut c: Compiler, body: u32, mut h: Heap) fails { BadFilter } {
+    let at = c.slot()
+    let _ = c.emit(.List { at })
+    let fork = c.emit(.Fork { to: 0 })
+    let _ = c.emit(.Down)
+    c.expr(body, mut h)?
+    let _ = c.emit(.Add { at })
+    c.land(fork)
+    let _ = c.emit(.Take { at })
+}
+
+/// Forms that name values or functions.
+fn Compiler.binding(mut c: Compiler, n: u32, mut h: Heap) fails { BadFilter } {
+    match c.tree.nodes[n.to_u64()] {
+        .Reduce { src, pat, init, step } => {
+            let state = c.slot()
+            c.aside(init, mut h)?
+            let _ = c.emit(.Store { at: state })
+            let fork = c.emit(.Fork { to: 0 })
+            c.aside(src, mut h)?
+            let _ = c.emit(.Down)
+            let names = c.declare([pat])
+            c.destructure(pat, mut h)?
+            let _ = c.emit(.Take { at: state })
+            c.expr(step, mut h)?
+            c.forget(names)
+            let _ = c.emit(.Store { at: state })
+            let _ = c.emit(.Back)
+            c.land(fork)
+            let _ = c.emit(.Take { at: state })
+        },
+        .Foreach { src, pat, init, step, out } => {
+            let state = c.slot()
+            c.aside(init, mut h)?
+            let _ = c.emit(.Store { at: state })
+            // The paths of the source count: `limit` hands them on.
+            let _ = c.emit(.Dup)
+            c.expr(src, mut h)?
+            let names = c.declare([pat])
+            c.destructure(pat, mut h)?
+            let _ = c.emit(.Take { at: state })
+            let _ = c.emit(.Down)
+            c.expr(step, mut h)?
+            let _ = c.emit(.Up)
+            let _ = c.emit(.Dup)
+            let _ = c.emit(.Store { at: state })
+            if out != NONE { c.expr(out, mut h)? }
+            c.forget(names)
+        },
+        .Bind { src, off, n: count, body } => c.bind(src, c.tree.kids.view_of()[off.to_u64()..(off + count).to_u64()].to_vec(), body, mut h)?,
+        .Def { name, off, n: count, body, rest } => {
+            let params = c.tree.kids.view_of()[off.to_u64()..(off + count).to_u64()].to_vec()
+            let f = c.define(name, params, body, mut h)?
+            c.known.push(Known { kind: .Func, name, arity: count, at: f, level: c.level })
+            c.expr(rest, mut h)?
+            c.forget(1)
+        },
+        _ => (),
+    }
+}
+
+fn Compiler.bind(mut c: Compiler, src: u32, pats: Vec<u32>, body: u32, mut h: Heap) fails { BadFilter } {
+    c.aside(src, mut h)?
+    let names = c.declare(pats)
+    if pats.len() == 1 {
+        c.destructure(pats[0], mut h)?
+        c.expr(body, mut h)?
+        c.forget(names)
+        return
+    }
+    // With `?//` a pattern that fails, or whose body fails, hands over to the next one.
+    let held = c.slot()
+    let _ = c.emit(.Store { at: held })
+    let ends: Vec<u32> = []
+    for i in 0..pats.len() {
+        let next: u32 = NONE
+        if i + 1 < pats.len() { next = c.emit(.Else { to: 0 }) }
+        for k in c.known.len() - names.to_u64()..c.known.len() { let at = c.known[k].at; let _ = c.emit(.Clear { at }) }
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.Load { up: 0, at: held })
+        c.destructure(pats[i], mut h)?
+        c.expr(body, mut h)?
+        if next == NONE { break }
+        let _ = c.emit(.TryEnd)
+        ends.push(c.emit(.Jump { to: 0 }))
+        c.land(next)
+    }
+    for e in ends { c.land(e) }
+    c.forget(names)
+}
+
+fn Compiler.forget(mut c: Compiler, n: u32) { c.known.truncate(c.known.len() - n.to_u64()) }
+
+/// Gives every variable of the patterns a slot and returns how many there are.
+fn Compiler.declare(mut c: Compiler, pats: [u32]) -> u32 {
+    let names: Vec<u32> = []
+    for p in pats { c.names_of(p, mut names) }
+    for name in names { let at = c.slot(); c.known.push(Known { kind: .Var, name, at, level: c.level }) }
+    names.len().to_u32()
+}
+
+fn Compiler.names_of(c: Compiler, pat: u32, mut names: Vec<u32>) {
+    match c.tree.pats[pat.to_u64()] {
+        .Var { name } => if !names.contains(name) { names.push(name) },
+        .Arr { off, n } => for i in off..off + n { c.names_of(c.tree.kids[i.to_u64()], mut names) },
+        .Obj { off, n } => for i in 0..n {
+            let at = (off + i * 3).to_u64()
+            let (name, inner) = (c.tree.kids[at], c.tree.kids[at + 2])
+            if name != NONE && !names.contains(name) { names.push(name) }
+            if inner != NONE { c.names_of(inner, mut names) }
+        },
+    }
+}
+
+/// Takes the value on top of the stack apart.
+fn Compiler.destructure(mut c: Compiler, pat: u32, mut h: Heap) fails { BadFilter } {
+    match c.tree.pats[pat.to_u64()] {
+        .Var { name } => { let k = c.lookup(name, NONE) ?? fail unknown("lost variable"); let _ = c.emit(.Store { at: k.at }) },
+        .Arr { off, n } => {
+            for i in 0..n {
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.Down)
+                let _ = c.emit(.Field { key: .Num { x: i.to_f64() } })
+                let _ = c.emit(.Up)
+                c.destructure(c.tree.kids[(off + i).to_u64()], mut h)?
+            }
+            let _ = c.emit(.Drop)
+        },
+        .Obj { off, n } => {
+            for i in 0..n {
+                let at = (off + i * 3).to_u64()
+                let (name, key, inner) = (c.tree.kids[at], c.tree.kids[at + 1], c.tree.kids[at + 2])
+                let _ = c.emit(.Dup)
+                c.under(key, mut h)?
+                let _ = c.emit(.Down)
+                let _ = c.emit(.Index)
+                let _ = c.emit(.Up)
+                if name != NONE {
+                    if inner != NONE { let _ = c.emit(.Dup) }
+                    let k = c.lookup(name, NONE) ?? fail unknown("lost variable")
+                    let _ = c.emit(.Store { at: k.at })
+                }
+                if inner != NONE { c.destructure(inner, mut h)? }
+            }
+            let _ = c.emit(.Drop)
+        },
+    }
+}
+
+/// `a op= b`: `b` sees the input, not the value at `a`.
+fn Compiler.update(mut c: Compiler, a: u32, b: u32, op: Option<Op>, mut h: Heap) fails { BadFilter } {
+    let name = c.tree.name("$$update")
+    let at = c.slot()
+    c.aside(b, mut h)?
+    let _ = c.emit(.Store { at })
+    c.known.push(Known { kind: .Var, name, at, level: c.level })
+    let (same, value) = (c.tree.add(.Same), c.tree.add(.Var { name }))
+    let step = c.tree.add(match op { .Some(o) => .Math { op: o, a: same, b: value }, .None => .Alt { a: same, b: value } })
+    c.call_named("_modify", [a, step], mut h)?
+    c.forget(1)
+}
+
+// ---- Names ----
+
+/// The last definition of a name. Variables and labels have the arity `NONE`.
+fn Compiler.lookup(c: Compiler, name: u32, arity: u32) -> Option<Known> {
+    for back in 1..=c.known.len() {
+        let k = c.known[c.known.len() - back]
+        if k.name != name { continue }
+        let fits = match k.kind { .Func | .Param => k.arity == arity, .Var | .Global { .. } | .Label => arity == NONE }
+        if fits { return .Some(k) }
+    }
+    .None
+}
+
+fn Compiler.variable(mut c: Compiler, name: u32) fails { BadFilter } {
+    if c.lookup(name, NONE) is .Some(k) {
+        let _ = c.emit(match k.kind { .Global { v } => .Const { v }, _ => .Load { up: c.level - k.level, at: k.at } })
+        return
+    }
+    let w = c.tree.names[name.to_u64()].clone()
+    if w == "ENV" { let _ = c.emit(.Ask { what: .Env }); return }
+    fail unknown("$$$w is not defined")
+}
+
+/// Compiles a function apart from the code around it.
+fn Compiler.define(mut c: Compiler, name: u32, params: Vec<u32>, body: u32, mut h: Heap) -> u32 fails { BadFilter } {
+    let skip = c.emit(.Jump { to: 0 })
+    let f = c.prog.funcs.len().to_u32()
+    c.prog.funcs.push(Func { entry: c.here() })
+    let (vars, known) = (c.vars, c.known.len())
+    if name != NONE { c.known.push(Known { kind: .Func, name, arity: params.len().to_u32(), at: f, level: c.level }) }
+    c.vars = 0
+    c.level += 1
+    for i in 0..params.len() { c.known.push(Known { kind: .Param, name: params[i] / 2, at: i.to_u32(), level: c.level }) }
+    for i in 0..params.len() {
+        if params[i] % 2 == 0 { continue }
+        let at = c.slot()
+        for op in [Code.Dup, Code.Down, Code.Param { up: 0, at: i.to_u32() }, Code.Up, Code.Store { at }] { let _ = c.emit(op) }
+        c.known.push(Known { kind: .Var, name: params[i] / 2, at, level: c.level })
+    }
+    c.expr(body, mut h)?
+    let _ = c.emit(.Ret)
+    c.prog.funcs[f.to_u64()].vars = c.vars
+    c.vars = vars
+    c.level -= 1
+    c.known.truncate(known)
+    c.land(skip)
+    f
+}
+
+/// Prepares the arguments of a call as code that the function may run.
+fn Compiler.arguments(mut c: Compiler, args: [u32], mut h: Heap) -> u32 fails { BadFilter } {
+    let ready: Vec<Arg> = []
+    for a in args {
+        if c.tree.nodes[a.to_u64()] is .Call { name, off: _, n } {
+            if n == 0 {
+                if c.lookup(name, 0) is .Some(k) {
+                    let up = c.level - k.level
+                    if k.kind is .Param { ready.push(.Pass { up, at: k.at }); continue }
+                    if k.kind is .Func { ready.push(.New { f: k.at, up }); continue }
+                }
+            }
+        }
+        let f = c.define(NONE, [], a, mut h)?
+        ready.push(.New { f, up: 0 })
+    }
+    let off = c.prog.args.len().to_u32()
+    for r in ready { c.prog.args.push(r) }
+    off
+}
+
+fn Compiler.call(mut c: Compiler, name: u32, off: u32, n: u32, mut h: Heap) fails { BadFilter } {
+    let args = c.tree.kids.view_of()[off.to_u64()..(off + n).to_u64()].to_vec()
+    if c.lookup(name, n) is .Some(k) {
+        let up = c.level - k.level
+        if k.kind is .Param { let _ = c.emit(.Param { up, at: k.at }); return }
+        let at = c.arguments(args, mut h)?
+        let _ = c.emit(.Call { f: k.at, up, off: at, n })
+        return
+    }
+    let w = c.tree.names[name.to_u64()].clone()
+    c.call_named(w, args, mut h)?
+}
+
+/// A function that comes with the language.
+fn Compiler.call_named(mut c: Compiler, w: str, args: [u32], mut h: Heap) fails { BadFilter } {
+    if c.special(w, args, mut h)? { return }
+    let n = args.len.to_u32()
+    if native_named(w, n) is .Some(f) {
+        // The last argument is the outer loop, as with operators.
+        for back in 1..=args.len { c.under(args[args.len - back], mut h)? }
+        let _ = c.emit(.Native { f, n })
+        return
+    }
+    let f = c.library(w, n, mut h)?
+    let off = c.arguments(args, mut h)?
+    // It needs nothing from the frames around it, so any frame will do.
+    let _ = c.emit(.Call { f, up: 0, off, n })
+}
+
+/// Compiles a definition of the prelude the first time it is used.
+fn Compiler.library(mut c: Compiler, w: str, n: u32, mut h: Heap) -> u32 fails { BadFilter } {
+    let id = "$w/$n"
+    if c.lib.lookup(id) is .Some(f) { return f }
+    let .Some(text) = prelude(id) else { fail unknown("$id is not defined") }
+    let root = try { parse_filter(text, mut c.tree, mut h)? } catch { BadFilter { at, why } => fail unknown("prelude $id at $at: $why") }
+    let .Def { name, off, n: count, body, .. } = c.tree.nodes[root.to_u64()] else { fail unknown("prelude $id") }
+    let params = c.tree.kids.view_of()[off.to_u64()..(off + count).to_u64()].to_vec()
+    let known = std.mem.take(mut c.known)
+    let level = c.level
+    c.level = 0
+    // A definition may use itself, so its number has to be known before its body is compiled.
+    c.lib.insert(id, c.prog.funcs.len().to_u32())
+    let f = c.define(name, params, body, mut h)?
+    c.level = level
+    c.known = move known
+    f
+}
+
+/// Functions that are plain code at the place of the call.
+fn Compiler.special(mut c: Compiler, w: str, args: [u32], mut h: Heap) -> bool fails { BadFilter } {
+    if args.len == 0 {
+        let op: Code = match w {
+            "empty" => .Back,
+            "input" => .Ask { what: .Input },
+            "_input" => .Ask { what: .Inputs },
+            "debug" => .Ask { what: .Debug },
+            "stderr" => .Ask { what: .Stderr },
+            "now" => .Ask { what: .Now },
+            "env" => .Ask { what: .Env },
+            "input_filename" => .Ask { what: .FileName },
+            "input_line_number" => .Ask { what: .LineNumber },
+            "halt" => .Ask { what: .Halt },
+            _ => return false,
+        }
+        let _ = c.emit(op)
+        return true
+    }
+    if args.len == 2 {
+        if w != "range" { return false }
+        c.under(args[0], mut h)?
+        c.under(args[1], mut h)?
+        let _ = c.emit(.Range)
+        return true
+    }
+    if args.len != 1 { return false }
+    match w {
+        "select" => {
+            c.under(args[0], mut h)?
+            let no = c.emit(.Unless { to: 0 })
+            let done = c.emit(.Jump { to: 0 })
+            c.land(no)
+            let _ = c.emit(.Back)
+            c.land(done)
+        },
+        "map" => {
+            let same = c.tree.add(.Same)
+            let each = c.tree.add(.Each { of: same })
+            let body = c.tree.add(.Pipe { a: each, b: args[0] })
+            c.collect(body, mut h)?
+        },
+        "path" => { let _ = c.emit(.PathStart); c.expr(args[0], mut h)?; let _ = c.emit(.PathEnd) },
+        "first" => {
+            let at = c.slot()
+            let _ = c.emit(.Label { at })
+            c.expr(args[0], mut h)?
+            let _ = c.emit(.Cut { at })
+        },
+        "range" => {
+            let zero = c.tree.add(.Const { v: .Num { x: 0.0 } })
+            c.under(zero, mut h)?
+            c.under(args[0], mut h)?
+            let _ = c.emit(.Range)
+        },
+        "getpath" => { c.under(args[0], mut h)?; let _ = c.emit(.GetPath) },
+        "halt_error" => { c.under(args[0], mut h)?; let _ = c.emit(.Ask { what: .HaltError }) },
+        _ => return false,
+    }
+    true
+}

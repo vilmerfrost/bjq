@@ -1,0 +1,95 @@
+namespace bjq
+
+/// Every result of a filter as compact JSON, one for each line. An error ends the list with `! message`.
+fn results(filter: str, input: str) -> str fails { BadFilter, BadJson } {
+    let h = Heap.new()
+    let prog = compile(std.bytes.of_str(filter), [], mut h)?
+    h.freeze()
+    let at: u64 = 0
+    let v = h.read_json(std.bytes.of_str(input), mut at, true)?
+    let m = Machine.new(move prog)
+    m.start(v)
+    let out: Vec<str> = []
+    let e = m.run(mut h)
+    loop {
+        match e {
+            .Out { v: x } => { out.push(h.show(x)); e = m.next(mut h) },
+            .Failed { v: x } => { out.push("! ${h.as_text(h.to_text(x))}"); break },
+            .Ask { v: x, .. } => e = m.answer(x, mut h),
+            .Done => break,
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn why_not(filter: str) -> str {
+    let h = Heap.new()
+    try { let _ = compile(std.bytes.of_str(filter), [], mut h)?; "" } catch { e => filter_error(std.bytes.of_str(filter), e) }
+}
+
+test "filters: paths" {
+    let doc = "{\"a\":{\"b c\":[1,2,{\"d\":null}]},\"e\":\"é𝄞x\"}"
+    for (f, want) in [(".a.\"b c\"[0]", "1"), (".a[\"b c\"][-1].d", "null"), (".a[\"b c\"][1:] | length", "2"), (".e[1:2]", "\"𝄞\""), (".a.b?.c", "null"), (".e.x?, 1", "1"), ("..|numbers", "1\n2"), (".a[][:1][]", "1"), (".nope[3:]", "null")] {
+        assert results(f, doc)? == want
+    }
+}
+
+test "filters: operators bind as in jq" {
+    for (f, want) in [("1 + 2 * 3 - 4 / 2", "5"), ("1, 2 | . * 10", "10\n20"), ("false // null // 3", "3"), ("1 as $$x | 2 as $$y | $$x - $$y, 9", "-1\n9"), ("1 + 2 as $$x | $$x * 2", "6"), ("not and true or false", "true"), ("1 == 1 and 2 != 3", "true"), ("-1 | -., - . + 1", "1\n2"), (".a = 1 | .b += 2 | .c //= 3 | .", "{\"a\":1,\"b\":2,\"c\":3}"), ("[1, 2 as $$x | $$x, 3]", "[1,2,3]"), ("{a: 1 | . + 1, b: 2}", "{\"a\":2,\"b\":2}")] {
+        assert results(f, "null")? == want
+    }
+}
+
+test "filters: errors can be caught where they arise and nowhere else" {
+    for (f, want) in [("try error(\"x\") catch .", "\"x\""), ("(try 1 catch 2) | error(\"y\")", "! 1".replace("1", "y")), ("[.[]? , 5]", "[5]"), ("try (1, error(\"z\"), 3) catch .", "1\n\"z\""), ("error(\"a\") // 1", "! a"), ("[.a, 1 | tostring | tonumber?]", "[1]"), ("try error({a: 1}) catch .a", "1"), ("first(1, error(\"late\"))", "1"), ("{} + 1", "! object ({}) and number (1) cannot be added")] {
+        assert results(f, "null")? == want
+    }
+}
+
+test "filters: generators, labels and recursion" {
+    for (f, want) in [("[limit(3; range(10))]", "[0,1,2]"), ("label $$f | 1, break $$f, 2", "1"), ("def f(g): [g, g]; f(1, 2)", "[1,2,1,2]"), ("def f($$a; b): $$a + b; f(1, 2; 10)", "11\n12"), ("def fac: if . < 2 then 1 else . * (. - 1 | fac) end; 5 | fac", "120"), ("reduce range(5) as $$i (0; . + $$i)", "10"), ("[foreach range(4) as $$i (0; . + $$i; select(. % 2 == 1))]", "[1,3]"), ("[(1, 2) + (10, 20)]", "[11,12,21,22]"), ("[range(0; 1; 0.3)] | length", "4"), ("isempty(empty), isempty(1, error)", "true\nfalse"), ("[[1, 2], [3, 4]] | [combinations]", "[[1,3],[1,4],[2,3],[2,4]]"), (". as [$$a] ?// $$a | $$a", "null")] {
+        assert results(f, "null")? == want
+    }
+}
+
+test "filters: updates leave the old value alone" {
+    let doc = "{\"a\":[1,2,3],\"b\":{\"c\":1}}"
+    for (f, want) in [(". as $$o | .a[1] = 9 | $$o.a, .a", "[1,2,3]\n[1,9,3]"), ("(.a[] | select(. > 1)) |= empty | .a", "[1]"), ("del(.a[0, 2], .b.c)", "{\"a\":[2],\"b\":{}}"), ("del(.a[0:2], .a[2]) | .a", "[]"), (".a |= map(. + 1) | .a", "[2,3,4]"), (".a[1:] = [7] | .a", "[1,7]"), (".a[-1] += 1 | .a[2]", "4"), ("to_entries | from_entries == {a: [1,2,3], b: {c: 1}}", "true"), (".x.y[2] = 0 | .x", "{\"y\":[null,null,0]}"), ("[paths]", "[[\"a\"],[\"a\",0],[\"a\",1],[\"a\",2],[\"b\"],[\"b\",\"c\"]]"), ("path(.a[1:] | .[0])", "[\"a\",{\"start\":1,\"end\":null},0]")] {
+        assert results(f, doc)? == want
+    }
+}
+
+test "filters: big numbers keep their digits until they are computed with" {
+    for (f, want) in [(".", "[100000000000000000001,1.10]"), (".[0] + 0", "1e+20"), (".[0] == 100000000000000000002", "false"), ("9007199254740993 == 9007199254740992", "false"), (".[1] == 1.1", "true"), ("[.[0], 100000000000000000000] | sort | .[0]", "100000000000000000000"), ("-(.[0])", "-100000000000000000001")] {
+        assert results(f, "[100000000000000000001, 1.10]")? == want
+    }
+}
+
+test "filters: regular expressions count characters" {
+    for (f, want) in [("[match(\"é\"; \"g\").offset]", "[1,3]"), ("sub(\"(?<x>b)\"; \"<\\(.x)>\")", "\"aé<b>é\""), ("[scan(\".\")] | length", "4"), ("split(\"é\"; null)", "[\"a\",\"b\",\"\"]"), ("test(\"B\"; \"i\"), test(\"B\")", "true\nfalse"), ("gsub(\"\"; \"-\")", "\"-a-é-b-é-\""), ("ascii_upcase", "\"AéBé\"")] {
+        assert results(f, "\"aébé\"")? == want
+    }
+}
+
+test "filters: deep nesting is refused, not a crash" {
+    let deep = "reduce range(200000) as $$i ([]; [.])"
+    assert results("$deep | tojson | length", "null")? != ""
+    assert results("[$deep] == [[$deep]]", "null")? == "! Comparison too deep"
+    assert results("[range(10001) | 0] as $$p | setpath($$p; 1)", "null")? == "! Path too deep"
+}
+
+test "filters: a collection keeps what is still in use" {
+    // Every step makes a text of 1 KB, so the heap is collected many times.
+    let f = "reduce range(300000) as $$i ({n: 0, keep: []}; .n += 1 | .text = (\"0123456789abcdef\" * 64) | if $$i % 100000 == 0 then .keep += [\"at \\($$i)\"] else . end) | .n, .keep, (.text | length)"
+    assert results(f, "null")? == "300000\n[\"at 0\",\"at 100000\",\"at 200000\"]\n1024"
+}
+
+test "a filter that does not compile says where" {
+    assert why_not(".a | nosuch(1)").starts_with("nosuch/1 is not defined")
+    assert why_not(".a |\n  }") == "unexpected '}' at line 2, column 3\n      }\n      ^"
+    assert why_not("\"abc").contains("the string does not end")
+    assert why_not("if . then 1").contains("too early")
+    assert why_not("import \"a\" as a; 1").contains("modules are not supported")
+    assert why_not("@nope").contains("nope is not a valid format")
+    assert why_not(".[0] | @csv, {a}, .. , \"\\(1 + 1)\"") == ""
+}

@@ -1,0 +1,333 @@
+namespace bjq
+
+// JSON to values and back. The reader accepts what jq accepts.
+
+/// Deeper input is refused, as in jq.
+pub const MAX_DEPTH: u32 = 10_000
+
+const SINGLE_QUOTE: str = "Invalid string literal; expected \", but got '"
+
+/// Where and why reading stopped. `more` means that the text ended too early, not that it is wrong.
+pub struct BadJson { at: u64, why: str, more: bool = false }
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+pub fn skip_space(s: [u8], mut at: u64) { while at < s.len && is_space(s[at]) { at += 1 } }
+
+/// Reads one value at `at`. When `last` is false, a number that touches the end may still go on.
+pub fn Heap.read_json(mut h: Heap, s: [u8], mut at: u64, last: bool) -> Val fails { BadJson } {
+    skip_space(s, mut at)
+    h.tmp.clear()
+    h.json_value(s, mut at, last, 0)?
+}
+
+@cold
+fn ended(at: u64) -> BadJson { BadJson { at, why: "Unfinished JSON term", more: true } }
+
+fn Heap.json_value(mut h: Heap, s: [u8], mut at: u64, last: bool, depth: u32) -> Val fails { BadJson } {
+    if at >= s.len { fail ended(at) }
+    let c = s[at]
+    if c == '"' { return h.json_string(s, mut at)? }
+    if c == '{' { return h.json_object(s, mut at, last, depth)? }
+    if c == '[' { return h.json_array(s, mut at, last, depth)? }
+    if c == '\'' { fail BadJson { at, why: SINGLE_QUOTE } }
+    h.json_word(s, mut at, last)?
+}
+
+fn Heap.json_word(mut h: Heap, s: [u8], mut at: u64, last: bool) -> Val fails { BadJson } {
+    let from = at
+    let c = s[at]
+    if is_digit(c) || c == '-' || c == '.' || c == '+' { at = number_end(s, at) }
+    while at < s.len && ((s[at] | 32) >= 'a' && (s[at] | 32) <= 'z' || is_digit(s[at])) { at += 1 }
+    let w = s[from..at]
+    if at == s.len && !last { at = from; fail ended(from) }
+    if w.len == 0 { fail BadJson { at: from, why: unexpected(c) } }
+    if word(w) is .Some(v) { return v }
+    if h.number(w) is .Some(v) { return v }
+    fail BadJson { at: from, why: "Invalid numeric literal" }
+}
+
+fn word(w: [u8]) -> Option<Val> {
+    match std.text.from_utf8_lossy(w) {
+        "true" => .Some(.Bool { b: true }),
+        "false" => .Some(.Bool { b: false }),
+        "null" => .Some(.Null),
+        "nan" | "NaN" | "-nan" | "-NaN" => .Some(.Num { x: std.f64.NAN }),
+        "Infinity" | "infinity" => .Some(.Num { x: std.f64.MAX }),
+        "-Infinity" | "-infinity" => .Some(.Num { x: -std.f64.MAX }),
+        _ => .None,
+    }
+}
+
+fn unexpected(c: u8) -> str {
+    if c > 32 && c < 127 { "Unexpected '${std.text.from_scalar(c.to_u32())}'" } else { "Unexpected character" }
+}
+
+fn Heap.json_string(mut h: Heap, s: [u8], mut at: u64) -> Val fails { BadJson } {
+    let open = at
+    let i = at + 1
+    let start = h.bytes.len()
+    loop {
+        let e = std.bytes.find_byte2(s, i, s.len, '"', '\\')
+        if e >= s.len { h.bytes.truncate(start); fail ended(open) }
+        h.bytes.push_bytes(s[i..e])
+        i = e + 1
+        if s[e] == '"' { break }
+        if i >= s.len { h.bytes.truncate(start); fail ended(open) }
+        i = h.json_escape(s, i)?
+    }
+    at = i
+    if !std.bytes.is_ascii(h.bytes.view_of()[start..]) && !std.bytes.is_valid_utf8(h.bytes.view_of()[start..]) {
+        let fixed = std.text.from_utf8_lossy(h.bytes.view_of()[start..])
+        h.bytes.truncate(start)
+        h.bytes.push_bytes(fixed)
+    }
+    h.str_tail(start)
+}
+
+/// The letter after a backslash is at `at`. Returns where the text goes on.
+fn Heap.json_escape(mut h: Heap, s: [u8], at: u64) -> u64 fails { BadJson } {
+    let plain: u8 = match s[at] {
+        '"' => '"', '\\' => '\\', '/' => '/',
+        'b' => 8u8, 'f' => 12u8, 'n' => '\n', 'r' => '\r', 't' => '\t',
+        'u' => 0u8,
+        _ => fail BadJson { at, why: "Invalid escape" },
+    }
+    if plain != 0 { h.bytes.push(plain); return at + 1 }
+    let c = hex4(s, at + 1)?
+    let next = at + 5
+    if c >= 0xD800 && c < 0xDC00 {
+        // A high surrogate needs its low half. Without it the text has lost something, so it is an error, as in jq.
+        if next >= s.len || (s[next] == '\\' && (next + 1 >= s.len || (s[next + 1] == 'u' && next + 6 > s.len))) { fail ended(at) }
+        let low: u32 = if s[next] == '\\' && s[next + 1] == 'u' { hex4(s, next + 2)? } else { 0 }
+        if low < 0xDC00 || low >= 0xE000 { fail BadJson { at, why: "Invalid \\uXXXX\\uXXXX surrogate pair escape" } }
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+        next += 6
+    }
+    push_scalar(mut h.bytes, c)
+    next
+}
+
+fn hex4(s: [u8], at: u64) -> u32 fails { BadJson } {
+    if at + 4 > s.len { fail ended(at) }
+    let c: u32 = 0
+    for i in at..at + 4 { c = c * 16 + (std.enc.hex_nibble(s[i]) ?? fail BadJson { at, why: "Invalid escape" }).to_u32() }
+    c
+}
+
+/// Half a surrogate pair and anything else that is no character becomes U+FFFD.
+pub fn push_scalar(mut out: Vec<u8>, code: u32) {
+    let c = if code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { 0xFFFDu32 } else { code }
+    if c < 0x80 { out.push(c.to_u8()); return }
+    if c < 0x800 { out.push((0xC0 | (c >> 6)).to_u8()) } else {
+        if c < 0x10000 { out.push((0xE0 | (c >> 12)).to_u8()) } else {
+            out.push((0xF0 | (c >> 18)).to_u8())
+            out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push((0x80 | (c & 63)).to_u8())
+}
+
+fn Heap.json_array(mut h: Heap, s: [u8], mut at: u64, last: bool, depth: u32) -> Val fails { BadJson } {
+    if depth >= MAX_DEPTH { fail BadJson { at, why: "Exceeds depth limit for parsing" } }
+    let mark = h.tmp.len()
+    at += 1
+    skip_space(s, mut at)
+    if at < s.len && s[at] == ']' { at += 1; return h.array([]) }
+    loop {
+        skip_space(s, mut at)
+        let v = h.json_value(s, mut at, last, depth + 1)?
+        h.tmp.push(v)
+        skip_space(s, mut at)
+        if at >= s.len { fail ended(at) }
+        let c = s[at]
+        if c == ',' { at += 1; continue }
+        if c == ']' { at += 1; break }
+        fail BadJson { at, why: "Expected separator between values" }
+    }
+    let off = h.slots.len().to_u32()
+    let len = (h.tmp.len() - mark).to_u32()
+    for i in mark..h.tmp.len() { let v = h.tmp[i]; h.slots.push(v) }
+    h.tmp.truncate(mark)
+    .Arr { id: h.node(Node { next: NONE, off, len, cap: len }) }
+}
+
+fn Heap.json_object(mut h: Heap, s: [u8], mut at: u64, last: bool, depth: u32) -> Val fails { BadJson } {
+    if depth >= MAX_DEPTH { fail BadJson { at, why: "Exceeds depth limit for parsing" } }
+    let mark = h.tmp.len()
+    at += 1
+    skip_space(s, mut at)
+    if at < s.len && s[at] == '}' { at += 1; return h.object() }
+    loop {
+        skip_space(s, mut at)
+        if at >= s.len { fail ended(at) }
+        if s[at] != '"' { fail BadJson { at, why: if s[at] == '\'' { SINGLE_QUOTE } else { "Object keys must be strings" } } }
+        let key = h.json_string(s, mut at)?
+        h.tmp.push(key)
+        skip_space(s, mut at)
+        if at >= s.len { fail ended(at) }
+        if s[at] != ':' { fail BadJson { at, why: "Objects must consist of key:value pairs" } }
+        at += 1
+        skip_space(s, mut at)
+        let v = h.json_value(s, mut at, last, depth + 1)?
+        h.tmp.push(v)
+        skip_space(s, mut at)
+        if at >= s.len { fail ended(at) }
+        let c = s[at]
+        if c == ',' { at += 1; continue }
+        if c == '}' { at += 1; break }
+        fail BadJson { at, why: "Expected separator between values" }
+    }
+    h.object_from_tmp(mark)
+}
+
+/// Makes an object of the pairs on the scratch stack. A repeated key keeps its place and takes the last value.
+fn Heap.object_from_tmp(mut h: Heap, mark: u64) -> Val {
+    let off = h.slots.len().to_u32()
+    let len = ((h.tmp.len() - mark) / 2).to_u32()
+    for i in mark..h.tmp.len() { let v = h.tmp[i]; h.slots.push(v) }
+    let n = Node { next: NONE, off, len, cap: len }
+    let unique = if len > LINEAR { h.index_keys(mut n) } else { h.keys_differ(n) }
+    if unique { h.tmp.truncate(mark); return .Obj { id: h.node(n) } }
+    let out = h.object()
+    let i = mark
+    while i < h.tmp.len() { let (k, v) = (h.tmp[i], h.tmp[i + 1]); out = h.set(out, k, v); i += 2 }
+    h.tmp.truncate(mark)
+    out
+}
+
+fn Heap.keys_differ(h: Heap, n: Node) -> bool {
+    for i in 1..std.num.max(n.len, 1) {
+        let key = h.slots[(n.off + i * 2).to_u64()]
+        for j in 0..i { if h.same_text(h.slots[(n.off + j * 2).to_u64()], key) { return false } }
+    }
+    true
+}
+
+// ---- Writing ----
+
+@derive(Copy)
+pub struct Style { indent: u32 = 2, tab: bool = false, sort: bool = false, ascii: bool = false }
+
+pub const COMPACT: Style = Style { indent: 0 }
+
+fn push_break(mut out: Vec<u8>, st: Style, depth: u32) {
+    if st.tab { out.push('\n'); for _ in 0..depth { out.push('\t') } }
+    else if st.indent > 0 { out.push('\n'); for _ in 0..depth * st.indent { out.push(' ') } }
+}
+
+/// An array or object of which the first `next` of `n` items are written.
+@derive(Copy)
+struct Open { id: u32, n: u32, next: u32 = 0, order: u32 = 0, object: bool = false }
+
+/// Open containers wait in a list and not on the stack, so nesting costs no stack.
+struct Writer { open: Vec<Open> = [], order: Vec<u32> = [] }
+
+pub fn Heap.write_json(h: Heap, v: Val, st: Style, mut out: Vec<u8>) {
+    let w = Writer {}
+    h.write_start(v, st, mut w, mut out)
+    while !w.open.is_empty() {
+        let depth = w.open.len()
+        let f = w.open[depth - 1]
+        if f.next == f.n {
+            push_break(mut out, st, depth.to_u32() - 1)
+            out.push(if f.object { '}' } else { ']' })
+            w.order.truncate(f.order.to_u64())
+            w.open.truncate(depth - 1)
+            continue
+        }
+        w.open[depth - 1].next = f.next + 1
+        if f.next > 0 { out.push(',') }
+        push_break(mut out, st, depth.to_u32())
+        if !f.object { h.write_start(h.peek(f.id, f.next), st, mut w, mut out); continue }
+        let e = if st.sort { w.order[(f.order + f.next).to_u64()] } else { f.next }
+        push_quoted(mut out, h.text(h.peek(f.id, e * 2)), st.ascii)
+        out.push(':')
+        if st.tab || st.indent > 0 { out.push(' ') }
+        h.write_start(h.peek(f.id, e * 2 + 1), st, mut w, mut out)
+    }
+}
+
+/// Writes a scalar, or opens a container and leaves its items to the caller.
+fn Heap.write_start(h: Heap, v: Val, st: Style, mut w: Writer, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push_bytes("null"),
+        .Bool { b } => out.push_bytes(if b { "true" } else { "false" }),
+        .Num { x } => push_num(mut out, x),
+        .Lit { .. } => out.push_bytes(h.text(v)),
+        .Str { .. } => push_quoted(mut out, h.text(v), st.ascii),
+        .Arr { id } => {
+            let n = h.len(v)
+            if n == 0 { out.push_bytes("[]"); return }
+            if w.open.len() > MAX_DEPTH.to_u64() { out.push_bytes("\"<skipped: too deep>\""); return }
+            out.push('[')
+            w.open.push(Open { id, n })
+        },
+        .Obj { id } => {
+            let n = h.len(v)
+            if n == 0 { out.push_bytes("{}"); return }
+            if w.open.len() > MAX_DEPTH.to_u64() { out.push_bytes("\"<skipped: too deep>\""); return }
+            out.push('{')
+            let order = w.order.len().to_u32()
+            if st.sort { for i in h.sorted(v) { w.order.push(i) } }
+            w.open.push(Open { id, n, order, object: true })
+        },
+    }
+}
+
+pub fn push_quoted(
+mut out: Vec<u8>, s: [u8], ascii: bool) {
+    out.push('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c >= 32 && c != '"' && c != '\\' && c != 127 && (c < 128 || !ascii) { i += 1; continue }
+        out.push_bytes(s[from..i])
+        i += if c < 128 { push_escape(mut out, c); 1 } else { push_ascii(mut out, s, i) }
+        from = i
+    }
+    out.push_bytes(s[from..])
+    out.push('"')
+}
+
+fn push_escape(mut out: Vec<u8>, c: u8) {
+    let short: u8 = match c { '"' => '"', '\\' => '\\', '\n' => 'n', '\t' => 't', '\r' => 'r', 8u8 => 'b', 12u8 => 'f', _ => 0u8 }
+    if short != 0 { out.push('\\'); out.push(short); return }
+    push_unicode(mut out, c.to_u32())
+}
+
+fn push_unicode(mut out: Vec<u8>, unit: u32) {
+    let hex: [u8] = b"0123456789abcdef"
+    out.push_bytes("\\u")
+    for shift in [12u32, 8, 4, 0] { out.push(hex[((unit >> shift) & 15).to_u64()]) }
+}
+
+/// Writes the character at `i` as `\u` escapes and returns its length in bytes.
+fn push_ascii(mut out: Vec<u8>, s: [u8], i: u64) -> u64 {
+    let (c, n) = scalar_at(s, i)
+    if c >= 0x10000 {
+        push_unicode(mut out, 0xD800 + ((c - 0x10000) >> 10))
+        push_unicode(mut out, 0xDC00 + ((c - 0x10000) & 1023))
+    } else { push_unicode(mut out, c) }
+    n
+}
+
+/// The character at `i` of valid UTF-8 and its length.
+pub fn scalar_at(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i].to_u32()
+    if c < 0x80 { return (c, 1) }
+    let n: u64 = if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    if i + n > s.len { return (0xFFFD, 1) }
+    let x = c & (if n == 2 { 0x1Fu32 } else if n == 3 { 0x0F } else { 0x07 })
+    for k in 1..n { x = (x << 6) | (s[i + k].to_u32() & 63) }
+    (x, n)
+}
+
+/// A value as compact JSON text.
+pub fn Heap.show(h: Heap, v: Val) -> str {
+    let out: Vec<u8> = []
+    h.write_json(v, COMPACT, mut out)
+    std.text.from_utf8_lossy(out)
+}

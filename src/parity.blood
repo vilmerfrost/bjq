@@ -1,0 +1,340 @@
+namespace bjq
+
+// What real jq prints. Every line is one run: arguments, input (or the name of a document), output and exit
+// status, recorded from jq 1.8.2 and jq 1.7, and only where both agree. `torture-check` compares this binary with
+// the record, and with the jq on the machine when there is one.
+
+const DOCS: str = r###"{"pkg":"{\n  \"name\": \"web-app\",\n  \"version\": \"2.4.1\",\n  \"private\": true,\n  \"scripts\": {\"build\": \"vite build\", \"test\": \"vitest run\", \"lint\": \"eslint .\"},\n  \"dependencies\": {\"react\": \"^18.2.0\", \"zod\": \"3.22.4\", \"@scope/ui\": \"workspace:*\"},\n  \"devDependencies\": {\"vite\": \"^5.0.0\", \"vitest\": \"^1.2.0\"},\n  \"engines\": {\"node\": \">=20\"}\n}\n","prs":"[{\"number\":12,\"title\":\"Fix login\",\"state\":\"open\",\"user\":{\"login\":\"ana\"},\"labels\":[{\"name\":\"bug\"},{\"name\":\"urgent\"}],\"draft\":false,\"additions\":10,\"merged_at\":null,\"head\":{\"ref\":\"fix/login\",\"sha\":\"a1b2c3d4e5\"}},{\"number\":15,\"title\":\"Add “dark” mode\",\"state\":\"closed\",\"user\":{\"login\":\"bo\"},\"labels\":[],\"draft\":false,\"additions\":240,\"merged_at\":\"2024-03-01T10:20:30Z\",\"head\":{\"ref\":\"feat/dark\",\"sha\":\"0f9e8d7c6b\"}},{\"number\":17,\"title\":\"WIP: cache\",\"state\":\"open\",\"user\":{\"login\":\"ana\"},\"labels\":[{\"name\":\"perf\"}],\"draft\":true,\"additions\":31,\"merged_at\":null,\"head\":{\"ref\":\"cache\",\"sha\":\"beefbeef00\"}}]\n","pods":"{\"kind\":\"List\",\"items\":[{\"metadata\":{\"name\":\"api-1\",\"namespace\":\"prod\",\"labels\":{\"app\":\"api\"}},\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"reg/api:1.4\",\"resources\":{\"limits\":{\"cpu\":\"500m\"}}},{\"name\":\"proxy\",\"image\":\"envoy:v1\"}]},\"status\":{\"phase\":\"Running\",\"restarts\":0}},{\"metadata\":{\"name\":\"job-7\",\"namespace\":\"batch\"},\"spec\":{\"containers\":[{\"name\":\"job\",\"image\":\"reg/job:2.0\"}]},\"status\":{\"phase\":\"Failed\",\"restarts\":4}}]}\n","log":"{\"ts\":1700000000,\"level\":\"info\",\"msg\":\"start\",\"ms\":1.5}\n{\"ts\":1700000003,\"level\":\"error\",\"msg\":\"no \\\"db\\\"\",\"ms\":120,\"err\":{\"code\":7}}\n{\"ts\":1700000009,\"level\":\"info\",\"msg\":\"done\\tok\",\"ms\":0.25}\n","text":"alpha beta\n\n  gamma\u00e9\nlast"}"###
+
+const PARITY: str = r###"
+{"g":"real","d":"pkg","a":["-r",".version"],"o":"2.4.1\n","c":0}
+{"g":"real","d":"pkg","a":[".scripts"],"o":"{\n  \"build\": \"vite build\",\n  \"test\": \"vitest run\",\n  \"lint\": \"eslint .\"\n}\n","c":0}
+{"g":"real","d":"pkg","a":["-r",".scripts | keys[]"],"o":"build\nlint\ntest\n","c":0}
+{"g":"real","d":"pkg","a":["-r",".dependencies | to_entries[] | \"\\(.key)@\\(.value)\""],"o":"react@^18.2.0\nzod@3.22.4\n@scope/ui@workspace:*\n","c":0}
+{"g":"real","d":"pkg","a":["-c",".dependencies + .devDependencies"],"o":"{\"react\":\"^18.2.0\",\"zod\":\"3.22.4\",\"@scope/ui\":\"workspace:*\",\"vite\":\"^5.0.0\",\"vitest\":\"^1.2.0\"}\n","c":0}
+{"g":"real","d":"pkg","a":[".dependencies.zod = \"3.23.0\""],"o":"{\n  \"name\": \"web-app\",\n  \"version\": \"2.4.1\",\n  \"private\": true,\n  \"scripts\": {\n    \"build\": \"vite build\",\n    \"test\": \"vitest run\",\n    \"lint\": \"eslint .\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"3.23.0\",\n    \"@scope/ui\": \"workspace:*\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^5.0.0\",\n    \"vitest\": \"^1.2.0\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  }\n}\n","c":0}
+{"g":"real","d":"pkg","a":["del(.devDependencies)"],"o":"{\n  \"name\": \"web-app\",\n  \"version\": \"2.4.1\",\n  \"private\": true,\n  \"scripts\": {\n    \"build\": \"vite build\",\n    \"test\": \"vitest run\",\n    \"lint\": \"eslint .\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"3.22.4\",\n    \"@scope/ui\": \"workspace:*\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  }\n}\n","c":0}
+{"g":"real","d":"pkg","a":[".version |= (split(\".\") | .[2] = (.[2] | tonumber + 1 | tostring) | join(\".\"))"],"o":"{\n  \"name\": \"web-app\",\n  \"version\": \"2.4.2\",\n  \"private\": true,\n  \"scripts\": {\n    \"build\": \"vite build\",\n    \"test\": \"vitest run\",\n    \"lint\": \"eslint .\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"3.22.4\",\n    \"@scope/ui\": \"workspace:*\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^5.0.0\",\n    \"vitest\": \"^1.2.0\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  }\n}\n","c":0}
+{"g":"real","d":"pkg","a":["-c",".dependencies | with_entries(select(.value | startswith(\"^\")))"],"o":"{\"react\":\"^18.2.0\"}\n","c":0}
+{"g":"real","d":"pkg","a":["-S","."],"o":"{\n  \"dependencies\": {\n    \"@scope/ui\": \"workspace:*\",\n    \"react\": \"^18.2.0\",\n    \"zod\": \"3.22.4\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^5.0.0\",\n    \"vitest\": \"^1.2.0\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  },\n  \"name\": \"web-app\",\n  \"private\": true,\n  \"scripts\": {\n    \"build\": \"vite build\",\n    \"lint\": \"eslint .\",\n    \"test\": \"vitest run\"\n  },\n  \"version\": \"2.4.1\"\n}\n","c":0}
+{"g":"real","d":"pkg","a":["-r",".dependencies.\"@scope/ui\", .engines[\"node\"]"],"o":"workspace:*\n>=20\n","c":0}
+{"g":"real","d":"pkg","a":["-e",".peerDependencies"],"o":"null\n","c":1}
+{"g":"real","d":"pkg","a":["-c","{name, node: .engines.node, deps: (.dependencies | length)}"],"o":"{\"name\":\"web-app\",\"node\":\">=20\",\"deps\":3}\n","c":0}
+{"g":"real","d":"pkg","a":["-c","[paths(type == \"string\") | join(\".\")]"],"o":"[\"name\",\"version\",\"scripts.build\",\"scripts.test\",\"scripts.lint\",\"dependencies.react\",\"dependencies.zod\",\"dependencies.@scope/ui\",\"devDependencies.vite\",\"devDependencies.vitest\",\"engines.node\"]\n","c":0}
+{"g":"real","d":"pkg","a":["--arg","v","9.9.9",".version = $v | .version"],"o":"\"9.9.9\"\n","c":0}
+{"g":"real","d":"prs","a":["-r",".[] | \"#\\(.number) \\(.title) (\\(.user.login))\""],"o":"#12 Fix login (ana)\n#15 Add “dark” mode (bo)\n#17 WIP: cache (ana)\n","c":0}
+{"g":"real","d":"prs","a":["-c","map(select(.state == \"open\" and (.draft | not)) | .number)"],"o":"[12]\n","c":0}
+{"g":"real","d":"prs","a":["-r",".[] | [.number, .title, .head.ref] | @tsv"],"o":"12\tFix login\tfix/login\n15\tAdd “dark” mode\tfeat/dark\n17\tWIP: cache\tcache\n","c":0}
+{"g":"real","d":"prs","a":["-r",".[] | [.number, .title, (.labels | map(.name) | join(\";\"))] | @csv"],"o":"12,\"Fix login\",\"bug;urgent\"\n15,\"Add “dark” mode\",\"\"\n17,\"WIP: cache\",\"perf\"\n","c":0}
+{"g":"real","d":"prs","a":["-c","group_by(.user.login) | map({user: .[0].user.login, prs: length, added: (map(.additions) | add)})"],"o":"[{\"user\":\"ana\",\"prs\":2,\"added\":41},{\"user\":\"bo\",\"prs\":1,\"added\":240}]\n","c":0}
+{"g":"real","d":"prs","a":["-c","[.[].labels[].name] | unique"],"o":"[\"bug\",\"perf\",\"urgent\"]\n","c":0}
+{"g":"real","d":"prs","a":["-c","map({number, short: .head.sha[0:7]})"],"o":"[{\"number\":12,\"short\":\"a1b2c3d\"},{\"number\":15,\"short\":\"0f9e8d7\"},{\"number\":17,\"short\":\"beefbee\"}]\n","c":0}
+{"g":"real","d":"prs","a":["-c","max_by(.additions) | {number, additions}"],"o":"{\"number\":15,\"additions\":240}\n","c":0}
+{"g":"real","d":"prs","a":["-c","map(select(any(.labels[]; .name == \"bug\")) | .title)"],"o":"[\"Fix login\"]\n","c":0}
+{"g":"real","d":"prs","a":["-c","sort_by(-.additions) | map(.number)"],"o":"[15,17,12]\n","c":0}
+{"g":"real","d":"prs","a":["-c","map(.merged_at // \"never\")"],"o":"[\"never\",\"2024-03-01T10:20:30Z\",\"never\"]\n","c":0}
+{"g":"real","d":"prs","a":["-c","map(select(.merged_at != null) | .merged_at | fromdateiso8601)"],"o":"[1709288430]\n","c":0}
+{"g":"real","d":"prs","a":["-c","INDEX(.number) | map_values(.title)"],"o":"{\"12\":\"Fix login\",\"15\":\"Add “dark” mode\",\"17\":\"WIP: cache\"}\n","c":0}
+{"g":"real","d":"prs","a":["-c","[.[] | select(.head.ref | test(\"^(fix|feat)/\")) | .head.ref | sub(\"^[^/]+/\"; \"\")]"],"o":"[\"login\",\"dark\"]\n","c":0}
+{"g":"real","d":"prs","a":["-c","reduce .[] as $p ({}; .[$p.state] += [$p.number])"],"o":"{\"open\":[12,17],\"closed\":[15]}\n","c":0}
+{"g":"real","d":"prs","a":["-c","(map(.additions) | add) as $sum | map({n: .number, pct: (.additions * 100 / $sum | floor)})"],"o":"[{\"n\":12,\"pct\":3},{\"n\":15,\"pct\":85},{\"n\":17,\"pct\":11}]\n","c":0}
+{"g":"real","d":"prs","a":["--argjson","n","15","-c",".[] | select(.number == $n) | .user"],"o":"{\"login\":\"bo\"}\n","c":0}
+{"g":"real","d":"prs","a":["-c","first(.[] | select(.draft)) | .number"],"o":"17\n","c":0}
+{"g":"real","d":"prs","a":["-c","del(.[].head, .[].user, .[].labels) | .[1]"],"o":"{\"number\":15,\"title\":\"Add “dark” mode\",\"state\":\"closed\",\"draft\":false,\"additions\":240,\"merged_at\":\"2024-03-01T10:20:30Z\"}\n","c":0}
+{"g":"real","d":"pods","a":["-r",".items[] | \"\\(.metadata.namespace)/\\(.metadata.name)\\t\\(.status.phase)\""],"o":"prod/api-1\tRunning\nbatch/job-7\tFailed\n","c":0}
+{"g":"real","d":"pods","a":["-c","[.items[].spec.containers[].image]"],"o":"[\"reg/api:1.4\",\"envoy:v1\",\"reg/job:2.0\"]\n","c":0}
+{"g":"real","d":"pods","a":["-c",".items[] | select(.status.phase != \"Running\") | .metadata.name"],"o":"\"job-7\"\n","c":0}
+{"g":"real","d":"pods","a":["-c","[.items[] | {name: .metadata.name, app: (.metadata.labels.app // \"none\")}]"],"o":"[{\"name\":\"api-1\",\"app\":\"api\"},{\"name\":\"job-7\",\"app\":\"none\"}]\n","c":0}
+{"g":"real","d":"pods","a":["-c","[.. | .image? // empty]"],"o":"[\"reg/api:1.4\",\"envoy:v1\",\"reg/job:2.0\"]\n","c":0}
+{"g":"real","d":"pods","a":["-c",".items |= map(select(.status.restarts > 0)) | .items | length"],"o":"1\n","c":0}
+{"g":"real","d":"pods","a":["-c",".items[0].spec.containers[0].resources.limits.cpu |= rtrimstr(\"m\") | .items[0].spec.containers[0].resources"],"o":"{\"limits\":{\"cpu\":\"500\"}}\n","c":0}
+{"g":"real","d":"pods","a":["-c","[.items[].spec.containers | map(.name) | combinations(1)]"],"o":"[[\"api\"],[\"proxy\"],[\"job\"]]\n","c":0}
+{"g":"real","d":"pods","a":["-c",".items | map({(.metadata.name): .status.restarts}) | add"],"o":"{\"api-1\":0,\"job-7\":4}\n","c":0}
+{"g":"real","d":"pods","a":["-c","[.items[] | .spec.containers[] as {$name, $image} | [$name, ($image | split(\":\") | last)]]"],"o":"[[\"api\",\"1.4\"],[\"proxy\",\"v1\"],[\"job\",\"2.0\"]]\n","c":0}
+{"g":"real","d":"pods","a":["-c","[limit(2; .items[].spec.containers[].name)]"],"o":"[\"api\",\"proxy\"]\n","c":0}
+{"g":"real","d":"pods","a":["-c",".items | any(.status.phase == \"Failed\"), all(.status.restarts < 9)"],"o":"true\ntrue\n","c":0}
+{"g":"flags","d":"log","a":["-c","."],"o":"{\"ts\":1700000000,\"level\":\"info\",\"msg\":\"start\",\"ms\":1.5}\n{\"ts\":1700000003,\"level\":\"error\",\"msg\":\"no \\\"db\\\"\",\"ms\":120,\"err\":{\"code\":7}}\n{\"ts\":1700000009,\"level\":\"info\",\"msg\":\"done\\tok\",\"ms\":0.25}\n","c":0}
+{"g":"flags","d":"log","a":["."],"o":"{\n  \"ts\": 1700000000,\n  \"level\": \"info\",\n  \"msg\": \"start\",\n  \"ms\": 1.5\n}\n{\n  \"ts\": 1700000003,\n  \"level\": \"error\",\n  \"msg\": \"no \\\"db\\\"\",\n  \"ms\": 120,\n  \"err\": {\n    \"code\": 7\n  }\n}\n{\n  \"ts\": 1700000009,\n  \"level\": \"info\",\n  \"msg\": \"done\\tok\",\n  \"ms\": 0.25\n}\n","c":0}
+{"g":"flags","d":"log","a":["-r",".msg"],"o":"start\nno \"db\"\ndone\tok\n","c":0}
+{"g":"flags","d":"log","a":["-j",".level, \" \""],"o":"info error info ","c":0}
+{"g":"flags","d":"log","a":["-c","select(.level == \"error\") | .err.code"],"o":"7\n","c":0}
+{"g":"flags","d":"log","a":["-s","length, (map(.ms) | add), (map(.level) | group_by(.) | map({(.[0]): length}) | add)"],"o":"3\n121.75\n{\n  \"error\": 1,\n  \"info\": 2\n}\n","c":0}
+{"g":"flags","d":"log","a":["-c","-s","map(.ts | todate)"],"o":"[\"2023-11-14T22:13:20Z\",\"2023-11-14T22:13:23Z\",\"2023-11-14T22:13:29Z\"]\n","c":0}
+{"g":"flags","d":"log","a":["-n","[inputs.ts] | max - min"],"o":"9\n","c":0}
+{"g":"flags","d":"log","a":["-n","reduce inputs as $l (0; . + $l.ms)"],"o":"121.75\n","c":0}
+{"g":"flags","d":"log","a":["-c","[., input] | map(.ts)"],"o":"[1700000000,1700000003]\n","c":5}
+{"g":"flags","d":"log","a":["-rc","[.ts, .msg]"],"o":"[1700000000,\"start\"]\n[1700000003,\"no \\\"db\\\"\"]\n[1700000009,\"done\\tok\"]\n","c":0}
+{"g":"flags","d":"log","a":["-e",".err != null"],"o":"false\ntrue\nfalse\n","c":1}
+{"g":"flags","d":"log","a":["-e",".ms"],"o":"1.5\n120\n0.25\n","c":0}
+{"g":"flags","d":"log","a":["-e","empty"],"o":"","c":4}
+{"g":"flags","d":"log","a":["-c","-S","{b: 1, a: {d: 1, c: 2}}"],"o":"{\"a\":{\"c\":2,\"d\":1},\"b\":1}\n{\"a\":{\"c\":2,\"d\":1},\"b\":1}\n{\"a\":{\"c\":2,\"d\":1},\"b\":1}\n","c":0}
+{"g":"flags","d":"log","a":["--tab","-S",".err"],"o":"null\n{\n\t\"code\": 7\n}\nnull\n","c":0}
+{"g":"flags","d":"log","a":["--indent","3","{a: [1, {b: 2}], c: [], d: {}}"],"o":"{\n   \"a\": [\n      1,\n      {\n         \"b\": 2\n      }\n   ],\n   \"c\": [],\n   \"d\": {}\n}\n{\n   \"a\": [\n      1,\n      {\n         \"b\": 2\n      }\n   ],\n   \"c\": [],\n   \"d\": {}\n}\n{\n   \"a\": [\n      1,\n      {\n         \"b\": 2\n      }\n   ],\n   \"c\": [],\n   \"d\": {}\n}\n","c":0}
+{"g":"flags","d":"text","a":["-R","."],"o":"\"alpha beta\"\n\"\"\n\"  gammaé\"\n\"last\"\n","c":0}
+{"g":"flags","d":"text","a":["-Rs","split(\"\\n\") | length"],"o":"4\n","c":0}
+{"g":"flags","d":"text","a":["-Rr","ascii_upcase"],"o":"ALPHA BETA\n\n  GAMMAé\nLAST\n","c":0}
+{"g":"flags","d":"text","a":["-Rn","[inputs | select(length > 0)] | length"],"o":"3\n","c":0}
+{"g":"flags","i":"","a":["."],"o":"","c":0}
+{"g":"flags","i":"","a":["-e","."],"o":"","c":4}
+{"g":"flags","i":"","a":["-s","."],"o":"[]\n","c":0}
+{"g":"flags","i":"","a":["-n","1, null"],"o":"1\nnull\n","c":0}
+{"g":"flags","i":"","a":["-ne","1, null"],"o":"1\nnull\n","c":1}
+{"g":"flags","i":"","a":["-nr","[\"a\"], \"b\\nc\", 1"],"o":"[\n  \"a\"\n]\nb\nc\n1\n","c":0}
+{"g":"flags","i":"","a":["-nc","--arg","a","1","--argjson","b","{\"x\":[1.50]}","[$a, $b, $ARGS.named]"],"o":"[\"1\",{\"x\":[1.50]},{\"a\":\"1\",\"b\":{\"x\":[1.50]}}]\n","c":0}
+{"g":"flags","i":"","a":["-nc","$ARGS","--args","x","y"],"o":"{\"positional\":[\"x\",\"y\"],\"named\":{}}\n","c":0}
+{"g":"flags","i":"","a":["-nc","$ARGS.positional","--jsonargs","1","{\"a\":null}"],"o":"[1,{\"a\":null}]\n","c":0}
+{"g":"flags","i":"","a":["-na","\"é𝄞\""],"o":"\"\\u00e9\\ud834\\udd1e\"\n","c":0}
+{"g":"flags","i":"1 2 3","a":["-c","[., 1]"],"o":"[1,1]\n[2,1]\n[3,1]\n","c":0}
+{"g":"flags","i":"\"a\" 1","a":[". + 1"],"o":"2\n","c":0}
+{"g":"flags","i":"1 \"a\"","a":[". + 1"],"o":"2\n","c":5}
+{"g":"values","i":"[1.0, 1.10, 100000000000000000001, 1e2, -0, 0.00001, 1E-7, 123456789012]","a":["-c","."],"o":"[1.0,1.10,100000000000000000001,1E+2,-0,0.00001,1E-7,123456789012]\n","c":0}
+{"g":"values","i":"[1.0, 1.10, 3, 1e3, 0.1, 1e17, 123456789012]","a":["-c","map(. + 0)"],"o":"[1,1.1,3,1000,0.1,1e+17,123456789012]\n","c":0}
+{"g":"values","i":"\"\\u00e9\\ud83d\\ude00\\n\\t\\\"\\\\\\u0001\\u007f/\"","a":[".","-r"],"o":"é😀\n\t\"\\\u0001\u007f/\n","c":0}
+{"g":"values","i":"{\"a\":1,\"b\":2,\"a\":3}","a":["-c","."],"o":"{\"a\":3,\"b\":2}\n","c":0}
+{"g":"values","i":" [ ] { } \n null","a":["-c","."],"o":"[]\n{}\nnull\n","c":0}
+{"g":"values","i":"{\"å\":{\"\":[[],{}]}}","a":["."],"o":"{\n  \"å\": {\n    \"\": [\n      [],\n      {}\n    ]\n  }\n}\n","c":0}
+{"g":"values","i":"[[[[[[[[1]]]]]]]]","a":["-c","flatten, getpath([0,0,0,0,0,0,0,0])"],"o":"[1]\n1\n","c":0}
+{"g":"values","i":"null","a":["-c",".a.b.c, .[3], .[1:2], (.a // 1), length"],"o":"null\nnull\nnull\n1\n0\n","c":0}
+{"g":"values","i":"{\"a\":null}","a":["-c",".a, .a.b, (.a | not), [.a[]?], has(\"a\"), has(\"b\")"],"o":"null\nnull\ntrue\n[]\ntrue\nfalse\n","c":0}
+{"g":"values","i":"[3,null,\"a\",[1],{\"a\":1},true,false,1.5,\"B\"]","a":["-c","sort, map(type), unique"],"o":"[null,false,true,1.5,3,\"B\",\"a\",[1],{\"a\":1}]\n[\"number\",\"null\",\"string\",\"array\",\"object\",\"boolean\",\"boolean\",\"number\",\"string\"]\n[null,false,true,1.5,3,\"B\",\"a\",[1],{\"a\":1}]\n","c":0}
+{"g":"numbers","a":["-nc","\"a\"|isinfinite"],"o":"false\n","c":0}
+{"g":"core","a":["-nc","\"a\"|isnormal"],"o":"false\n","c":0}
+{"g":"numbers","a":["-nc","\"a\"|isnan"],"o":"false\n","c":0}
+{"g":"core","a":["-nc","\"a\"|frexp"],"o":"","c":5}
+{"g":"core","a":["-nc","[1]|has(\"a\")"],"o":"","c":5}
+{"g":"regex","a":["-nc","\"a\"|test(1;null)"],"o":"","c":5}
+{"g":"regex","a":["-nc","1|test(\"a\")"],"o":"","c":5}
+{"g":"regex","a":["-nc","\"a\"|sub(1;\"b\")"],"o":"","c":5}
+{"g":"regex","a":["-nc","\"a\"|sub(\"b\";1)"],"o":"\"a\"\n","c":0}
+{"g":"regex","a":["-nc","\"a\"|test(\"a\";1)"],"o":"","c":5}
+{"g":"regex","a":["-nc","\"a\"|sub(\"a\";empty)"],"o":"\"a\"\n","c":0}
+{"g":"regex","a":["-nc","\"aba\"|[sub(\"a\";\"x\",\"y\";\"g\")]"],"o":"[\"xbx\",\"yby\"]\n","c":0}
+{"g":"paths","a":["-nc","[1,2,3]|getpath([{\"start\":1}])"],"o":"","c":5}
+{"g":"updates","a":["-nc","{} | .a.b |= empty"],"o":"{}\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|(.[]|select(.>1)) |= empty"],"o":"[1]\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3,4,5]|(.[]|select(.>1)) |= empty"],"o":"[1]\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|.[1:]|=map(.+1)"],"o":"[1,3,4]\n","c":0}
+{"g":"paths","a":["-nc","getpath([\"a\",0])"],"o":"null\n","c":0}
+{"g":"regex","a":["-nc","[1]|splits(\"a\")"],"o":"","c":5}
+{"g":"text","a":["-nc","@text \"a\\(1)\""],"o":"\"a1\"\n","c":0}
+{"g":"regex","a":["-nc","splits(1)"],"o":"","c":5}
+{"g":"core","a":["-nc","5.5|frexp"],"o":"[0.6875,3]\n","c":0}
+{"g":"paths","a":["-nc","[3,1]|getpath([5])"],"o":"null\n","c":0}
+{"g":"text","a":["-nc","\"1 2\"|tonumber"],"o":"","c":5}
+{"g":"text","a":["-nc","\"0x1\"|tonumber"],"o":"","c":5}
+{"g":"text","a":["-nc","\"nan\"|tonumber"],"o":"null\n","c":0}
+{"g":"text","a":["-nc","\"1e1000\"|tonumber"],"o":"1E+1000\n","c":0}
+{"g":"numbers","a":["-nc","1e1000"],"o":"1E+1000\n","c":0}
+{"g":"numbers","a":["-nc","[1e1000]"],"o":"[1E+1000]\n","c":0}
+{"g":"regex","a":["-nc","\"a,b\"|ascii_downcase|split(\",\")"],"o":"[\"a\",\"b\"]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":[1,2]}|tostream"],"o":"[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",1]]\n[[\"a\"]]\n","c":0}
+{"g":"lists","a":["-nc","[limit(3;repeat(1))]"],"o":"[1,1,1]\n","c":0}
+{"g":"control","a":["-nc","error"],"o":"","c":5}
+{"g":"control","a":["-nc","try error catch ."],"o":"null\n","c":0}
+{"g":"control","a":["-nc","{a:1}|error"],"o":"","c":5}
+{"g":"core","a":["-nc","input"],"o":"","c":5}
+{"g":"lists","a":["-nc","[1,2]|first(.[]),last(.[]),nth(1;.[]),nth(1)"],"o":"1\n2\n2\n2\n","c":0}
+{"g":"paths","a":["-nc","[1,2]|path(first(.[]))"],"o":"[0]\n","c":0}
+{"g":"paths","a":["-nc","[1,2]|path(last(.[]))"],"o":"","c":5}
+{"g":"paths","a":["-nc","[1,2]|path(first),path(last)"],"o":"[0]\n[-1]\n","c":0}
+{"g":"lists","a":["-nc","[[1,2],[3]]|last(.[][])"],"o":"3\n","c":0}
+{"g":"lists","a":["-nc","{\"a\":{\"b\":2}}|to_entries[]|.value.b"],"o":"2\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|.[1:]=[9]"],"o":"[1,9]\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|.[-1:]=[9,9]"],"o":"[1,2,9,9]\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|.[-1]=9"],"o":"[1,2,9]\n","c":0}
+{"g":"updates","a":["-nc","[1,2,3]|.[-5]=9"],"o":"","c":5}
+{"g":"paths","a":["-nc","[1,2,3]|del(.[-1])"],"o":"[1,2]\n","c":0}
+{"g":"paths","a":["-nc","[1,2,3]|del(.[1:])"],"o":"[1]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}|has(\"a\",\"b\")"],"o":"true\nfalse\n","c":0}
+{"g":"core","a":["-nc","\"abc\"|.[1:2]"],"o":"\"b\"\n","c":0}
+{"g":"core","a":["-nc","\"abc\"|.[-1:]"],"o":"\"c\"\n","c":0}
+{"g":"core","a":["-nc","\"abc\"|.[:-1]"],"o":"\"ab\"\n","c":0}
+{"g":"lists","a":["-nc","[1,[2,[3,[4]]]]|flatten(1)"],"o":"[1,2,[3,[4]]]\n","c":0}
+{"g":"lists","a":["-nc","[1,[2,[3,[4]]]]|flatten(0)"],"o":"[1,[2,[3,[4]]]]\n","c":0}
+{"g":"core","a":["-nc","[1,2,3]|IN(.[];2,3)"],"o":"true\n","c":0}
+{"g":"core","a":["-nc","[{\"a\":1,\"b\":2},{\"a\":3}]|INDEX(.a)"],"o":"{\"1\":{\"a\":1,\"b\":2},\"3\":{\"a\":3}}\n","c":0}
+{"g":"text","a":["-nc","\"abc\"|explode|implode"],"o":"\"abc\"\n","c":0}
+{"g":"core","a":["-nc","\"\\(1;2)\""],"o":"","c":3}
+{"g":"control","a":["-nc","\"x\" as $x|\"y\" as $y|[$x,$y,$__loc__]"],"o":"[\"x\",\"y\",{\"file\":\"<top-level>\",\"line\":1}]\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":1}|.b//=\"x\"|.a//=\"y\""],"o":"{\"a\":1,\"b\":\"x\"}\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":1}|.a+=1|.a-=3|.a*=4|.a/=2|.a%=3"],"o":"{\"a\":-2}\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":[1,2]}|.a[]+=1"],"o":"{\"a\":[2,3]}\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":1}|.b=.a"],"o":"{\"a\":1,\"b\":1}\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":{\"b\":1}}|.a|=.b"],"o":"{\"a\":1}\n","c":0}
+{"g":"updates","a":["-nc","[1,2]|.[0]=(3,4)"],"o":"[3,2]\n[4,2]\n","c":0}
+{"g":"updates","a":["-nc","[1,2]|.[0]|=(3,4)"],"o":"[3,2]\n","c":0}
+{"g":"updates","a":["-nc","[1,2]|.[0]+=(3,4)"],"o":"[4,2]\n[5,2]\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":[{\"b\":1},{\"b\":2}]}|.a|=map(select(.b>1))"],"o":"{\"a\":[{\"b\":2}]}\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":[{\"b\":1},{\"b\":2}]}|del(.a[]|select(.b==1))"],"o":"{\"a\":[{\"b\":2}]}\n","c":0}
+{"g":"core","a":["-nc","[.[]?]"],"o":"[]\n","c":0}
+{"g":"core","a":["-nc","[1,2]|.[]?"],"o":"1\n2\n","c":0}
+{"g":"core","a":["-nc","1|.[]?"],"o":"","c":0}
+{"g":"lists","a":["-nc","[1,2,3]|any(.>2),all(.>0),any,all"],"o":"true\ntrue\ntrue\ntrue\n","c":0}
+{"g":"lists","a":["-nc","[]|any,all,add,min,max"],"o":"false\ntrue\nnull\nnull\nnull\n","c":0}
+{"g":"lists","a":["-nc","{}|any,all,add"],"o":"false\ntrue\nnull\n","c":0}
+{"g":"lists","a":["-nc","[1,\"a\",null]|sort"],"o":"[null,1,\"a\"]\n","c":0}
+{"g":"lists","a":["-nc","[{\"a\":2},{\"a\":1}]|sort_by(.a),min_by(.a),max_by(.a)"],"o":"[{\"a\":1},{\"a\":2}]\n{\"a\":1}\n{\"a\":2}\n","c":0}
+{"g":"lists","a":["-nc","[{\"a\":2,\"b\":1},{\"a\":1,\"b\":2}]|sort_by(.b,.a)"],"o":"[{\"a\":2,\"b\":1},{\"a\":1,\"b\":2}]\n","c":0}
+{"g":"lists","a":["-nc","[3,1,2]|sort_by(-.)"],"o":"[3,2,1]\n","c":0}
+{"g":"lists","a":["-nc","[1,1,2]|unique,group_by(.)"],"o":"[1,2]\n[[1,1],[2]]\n","c":0}
+{"g":"lists","a":["-nc","[\"ab\",\"c\"]|unique_by(length)"],"o":"[\"c\",\"ab\"]\n","c":0}
+{"g":"regex","a":["-nc","\"a-b_c\"|gsub(\"[-_](?<c>.)\";.c|ascii_upcase)"],"o":"\"aBC\"\n","c":0}
+{"g":"regex","a":["-nc","\"aXbX\"|[match(\"X\";\"g\").offset]"],"o":"[1,3]\n","c":0}
+{"g":"regex","a":["-nc","\"foo bar foo\"|[match(\"foo\";\"g\")|.offset]"],"o":"[0,8]\n","c":0}
+{"g":"regex","a":["-nc","\"test 123\"|[scan(\"\\\\d+\")]"],"o":"[\"123\"]\n","c":0}
+{"g":"regex","a":["-nc","\"test 123\"|[scan(\"(\\\\w)(\\\\d)\")]"],"o":"[[\"1\",\"2\"]]\n","c":0}
+{"g":"regex","a":["-nc","\"abc\"|test(\"B\";\"i\")"],"o":"true\n","c":0}
+{"g":"regex","a":["-nc","\"abc\"|test(\"a b c\";\"x\")"],"o":"true\n","c":0}
+{"g":"regex","a":["-nc","\"a.b\"|split(\".\")"],"o":"[\"a\",\"b\"]\n","c":0}
+{"g":"regex","a":["-nc","\"a1b22\"|split(\"\\\\d+\";null)"],"o":"[\"a\",\"b\",\"\"]\n","c":0}
+{"g":"regex","a":["-nc","\"aaa\"|sub(\"a\";\"b\")"],"o":"\"baa\"\n","c":0}
+{"g":"regex","a":["-nc","\"aaa\"|gsub(\"^a\";\"b\")"],"o":"\"baa\"\n","c":0}
+{"g":"regex","a":["-nc","\"aaa\"|gsub(\"\";\"b\")"],"o":"\"bababab\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab12\"|capture(\"(?<l>[a-z]+)(?<n>\\\\d+)\")"],"o":"{\"l\":\"ab\",\"n\":\"12\"}\n","c":0}
+{"g":"dates","a":["-nc","\"2015-03-05T23:51:47Z\"|fromdate"],"o":"1425599507\n","c":0}
+{"g":"dates","a":["-nc","1425599507|todate"],"o":"\"2015-03-05T23:51:47Z\"\n","c":0}
+{"g":"dates","a":["-nc","1425599507|gmtime|mktime"],"o":"1425599507\n","c":0}
+{"g":"dates","a":["-nc","1425599507|strftime(\"%A, %B %d, %Y\")"],"o":"\"Thursday, March 05, 2015\"\n","c":0}
+{"g":"dates","a":["-nc","\"2015-03-05T23:51:47Z\"|strptime(\"%Y-%m-%dT%H:%M:%SZ\")"],"o":"[2015,2,5,23,51,47,4,63]\n","c":0}
+{"g":"core","a":["-nc","[1,2]|combinations"],"o":"","c":5}
+{"g":"core","a":["-nc","[[1,2],[3,4]]|[combinations]"],"o":"[[1,3],[1,4],[2,3],[2,4]]\n","c":0}
+{"g":"core","a":["-nc","[[0,1]|combinations(2)]"],"o":"[[0,0],[0,1],[1,0],[1,1]]\n","c":0}
+{"g":"text","a":["-nc","[1,2]|tojson,tostring"],"o":"\"[1,2]\"\n\"[1,2]\"\n","c":0}
+{"g":"text","a":["-nc","\"[1,2]\"|fromjson"],"o":"[1,2]\n","c":0}
+{"g":"text","a":["-nc","{\"b\":1,\"a\":2}|keys,keys_unsorted,tojson"],"o":"[\"a\",\"b\"]\n[\"b\",\"a\"]\n\"{\\\"b\\\":1,\\\"a\\\":2}\"\n","c":0}
+{"g":"control","a":["-nc","{\"a\":null}|.a//\"d\""],"o":"\"d\"\n","c":0}
+{"g":"control","a":["-nc","{\"a\":false}|.a//\"d\""],"o":"\"d\"\n","c":0}
+{"g":"control","a":["-nc","[false,1]|.[]//\"d\""],"o":"1\n","c":0}
+{"g":"control","a":["-nc","[false,null]|.[]//\"d\""],"o":"\"d\"\n","c":0}
+{"g":"control","a":["-nc","(1,null,2)//3"],"o":"1\n2\n","c":0}
+{"g":"control","a":["-nc","empty//3"],"o":"3\n","c":0}
+{"g":"core","a":["-nc","[1,2]-[2]"],"o":"[1]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":{\"b\":1}}*{\"a\":{\"c\":2}}"],"o":"{\"a\":{\"b\":1,\"c\":2}}\n","c":0}
+{"g":"core","a":["-nc","\"ab\"*3"],"o":"\"ababab\"\n","c":0}
+{"g":"core","a":["-nc","\"ab\"*0"],"o":"\"\"\n","c":0}
+{"g":"core","a":["-nc","\"a,b\"/\",\""],"o":"[\"a\",\"b\"]\n","c":0}
+{"g":"numbers","a":["-nc","10/4,10%3,-10%3,5%-3"],"o":"2.5\n1\n-1\n2\n","c":0}
+{"g":"core","a":["-nc","1/0"],"o":"","c":5}
+{"g":"core","a":["-nc","[1]/0"],"o":"","c":5}
+{"g":"control","a":["-nc","1 as [$a]|$a"],"o":"","c":5}
+{"g":"control","a":["-nc","[[1,2]]|.[] as [$a,$b]|$a+$b"],"o":"3\n","c":0}
+{"g":"control","a":["-nc","{\"a\":1,\"b\":[2]}|. as {a:$x,b:[$y]}|$x+$y"],"o":"3\n","c":0}
+{"g":"control","a":["-nc","{\"a\":1}|. as {$a}|$a"],"o":"1\n","c":0}
+{"g":"control","a":["-nc","{\"k\":\"a\",\"a\":5}|. as {k:$k}|.[$k]"],"o":"5\n","c":0}
+{"g":"control","a":["-nc","reduce range(5) as $i (0;.+$i)"],"o":"10\n","c":0}
+{"g":"control","a":["-nc","[foreach range(5) as $i (0;.+$i;[$i,.])]"],"o":"[[0,0],[1,1],[2,3],[3,6],[4,10]]\n","c":0}
+{"g":"lists","a":["-nc","[range(0;10;3)],[range(5;0;-2)]"],"o":"[0,3,6,9]\n[5,3,1]\n","c":0}
+{"g":"control","a":["-nc","[label $out|1,2,break $out,3]"],"o":"[1,2]\n","c":0}
+{"g":"control","a":["-nc","def f(x):x*2;f(3)"],"o":"6\n","c":0}
+{"g":"control","a":["-nc","def f($a;$b):$a+$b;f(1;2)"],"o":"3\n","c":0}
+{"g":"control","a":["-nc","def fac:if .<=1 then 1 else .*(.-1|fac) end;5|fac"],"o":"120\n","c":0}
+{"g":"control","a":["-nc","if . then 1 else 2 end"],"o":"2\n","c":0}
+{"g":"control","a":["-nc","if null then 1 elif 1 then 2 end"],"o":"2\n","c":0}
+{"g":"control","a":["-nc","[1,2]|if .[0]==1 then \"a\" end"],"o":"\"a\"\n","c":0}
+{"g":"control","a":["-nc","try error(\"x\") catch ."],"o":"\"x\"\n","c":0}
+{"g":"control","a":["-nc","try error({a:1}) catch .a"],"o":"1\n","c":0}
+{"g":"core","a":["-nc","[.[]?,1]"],"o":"[1]\n","c":0}
+{"g":"control","a":["-nc","(try error(\"x\")),1"],"o":"1\n","c":0}
+{"g":"core","a":["-nc",".a?,1"],"o":"null\n1\n","c":0}
+{"g":"core","a":["-nc","[1,2]|.[\"a\"]?"],"o":"","c":0}
+{"g":"core","a":["-nc","\"a\"|.[0]?"],"o":"","c":0}
+{"g":"core","a":["-nc","{\"a\":\"x\"}|\"v: \\(.a) \\(1+1)\""],"o":"\"v: x 2\"\n","c":0}
+{"g":"text","a":["-nc","@csv \"\\([1,\"a\"])\""],"o":"\"1,\\\"a\\\"\"\n","c":0}
+{"g":"text","a":["-nc","[1,\"a\\\"b\",null,true]|@csv,@tsv"],"o":"\"1,\\\"a\\\"\\\"b\\\",,true\"\n\"1\\ta\\\"b\\t\\ttrue\"\n","c":0}
+{"g":"text","a":["-nc","\"<a&b>\"|@html"],"o":"\"&lt;a&amp;b&gt;\"\n","c":0}
+{"g":"text","a":["-nc","\"a b/ü\"|@uri"],"o":"\"a%20b%2F%C3%BC\"\n","c":0}
+{"g":"text","a":["-nc","\"it's\"|@sh"],"o":"\"'it'\\\\''s'\"\n","c":0}
+{"g":"text","a":["-nc","[1,\"b c\"]|@sh"],"o":"\"1 'b c'\"\n","c":0}
+{"g":"text","a":["-nc","\"hello\"|@base64"],"o":"\"aGVsbG8=\"\n","c":0}
+{"g":"updates","a":["-nc","\"aGVsbG8=\"|@base64d"],"o":"\"hello\"\n","c":0}
+{"g":"paths","a":["-nc","[1,[2]]|getpath([1,0])"],"o":"2\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":[1,{\"b\":2}]}|[paths]"],"o":"[[\"a\"],[\"a\",0],[\"a\",1],[\"a\",1,\"b\"]]\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":[1,{\"b\":2}]}|[paths(type==\"number\")]"],"o":"[[\"a\",0],[\"a\",1,\"b\"]]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":[1,{\"b\":2}]}|[..]"],"o":"[{\"a\":[1,{\"b\":2}]},[1,{\"b\":2}],1,{\"b\":2},2]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":[1,{\"b\":2}]}|[..|numbers]"],"o":"[1,2]\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":1}|with_entries(.value+=1)"],"o":"{\"a\":2}\n","c":0}
+{"g":"updates","a":["-nc","{\"a\":1}|with_entries(.key|=\"x\"+.)"],"o":"{\"xa\":1}\n","c":0}
+{"g":"lists","a":["-nc","[{\"name\":\"a\",\"value\":1}]|from_entries"],"o":"{\"a\":1}\n","c":0}
+{"g":"lists","a":["-nc","[{\"key\":\"a\"}]|from_entries"],"o":"{\"a\":null}\n","c":0}
+{"g":"control","a":["-nc","{\"a\":1}|walk(if type==\"number\" then .+1 else . end)"],"o":"{\"a\":2}\n","c":0}
+{"g":"control","a":["-nc","[3,[1]]|walk(if type==\"array\" then sort else . end)"],"o":"[3,[1]]\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":1,\"b\":{\"c\":3}}|pick(.b.c)"],"o":"{\"b\":{\"c\":3}}\n","c":0}
+{"g":"paths","a":["-nc","[1,2,3]|pick(.[1])"],"o":"[null,2]\n","c":0}
+{"g":"lists","a":["-nc","[[1,2],[3]]|transpose"],"o":"[[1,3],[2,null]]\n","c":0}
+{"g":"lists","a":["-nc","[1,3]|bsearch(3),bsearch(2)"],"o":"1\n-2\n","c":0}
+{"g":"text","a":["-nc","\"abcb\"|indices(\"b\"),index(\"b\"),rindex(\"b\")"],"o":"[1,3]\n1\n3\n","c":0}
+{"g":"text","a":["-nc","[1,2,1]|indices(1),indices([1,2])"],"o":"[0,2]\n[0]\n","c":0}
+{"g":"text","a":["-nc","\"abc\"|contains(\"b\"),inside(\"xabcx\")"],"o":"true\ntrue\n","c":0}
+{"g":"text","a":["-nc","[\"foobar\"]|contains([\"bar\"])"],"o":"true\n","c":0}
+{"g":"text","a":["-nc","{\"a\":[1,2]}|contains({\"a\":[1]})"],"o":"true\n","c":0}
+{"g":"regex","a":["-nc","splits(\"a\")"],"o":"","c":5}
+{"g":"text","a":["-nc","\"x\"|ascii_upcase,length,utf8bytelength"],"o":"\"X\"\n1\n1\n","c":0}
+{"g":"text","a":["-nc","\"é\"|length,utf8bytelength"],"o":"1\n2\n","c":0}
+{"g":"core","a":["-nc","-5|length,abs"],"o":"5\n5\n","c":0}
+{"g":"core","a":["-nc","[1,2]|length"],"o":"2\n","c":0}
+{"g":"core","a":["-nc","null|length"],"o":"0\n","c":0}
+{"g":"core","a":["-nc","true|length"],"o":"","c":5}
+{"g":"numbers","a":["-nc","infinite,-infinite,nan"],"o":"1.7976931348623157e+308\n-1.7976931348623157e+308\nnull\n","c":0}
+{"g":"numbers","a":["-nc","[nan]|sort"],"o":"[null]\n","c":0}
+{"g":"numbers","a":["-nc","nan==nan,nan<nan"],"o":"false\ntrue\n","c":0}
+{"g":"numbers","a":["-nc","[nan,1]|min,max"],"o":"null\n1\n","c":0}
+{"g":"numbers","a":["-nc","1.0,1.50,100,1e3,0.1e-3"],"o":"1.0\n1.50\n100\n1E+3\n0.0001\n","c":0}
+{"g":"numbers","a":["-nc","3.0+0,1e17+0,123456789012345678"],"o":"3\n1e+17\n123456789012345678\n","c":0}
+{"g":"core","a":["-nc","0.1+0.2"],"o":"0.30000000000000004\n","c":0}
+{"g":"numbers","a":["-nc","1e-5+0"],"o":"1e-05\n","c":0}
+{"g":"core","a":["-nc","100000000000000000000+0"],"o":"1e+20\n","c":0}
+{"g":"core","a":["-nc","[.1,1.]"],"o":"[0.1,1]\n","c":0}
+{"g":"text","a":["-nc","5|tojson,tostring"],"o":"\"5\"\n\"5\"\n","c":0}
+{"g":"text","a":["-nc","\"5\"|tonumber"],"o":"5\n","c":0}
+{"g":"numbers","a":["-nc","\"\\u00e9\\ud83d\\ude00\""],"o":"\"é😀\"\n","c":0}
+{"g":"core","a":["-nc","\"a\\tb\\n\""],"o":"\"a\\tb\\n\"\n","c":0}
+{"g":"core","a":["-nc","\"\\u0000\\u001f\\u007f\""],"o":"\"\\u0000\\u001f\\u007f\"\n","c":0}
+{"g":"core","a":["-nc","{\"a b\":1}|.\"a b\",.[\"a b\"]"],"o":"1\n1\n","c":0}
+{"g":"core","a":["-nc","{\"a\":{\"b\":1}}|.a.b,.a[\"b\"],.\"a\".\"b\",.\"a\".b"],"o":"1\n1\n1\n1\n","c":0}
+{"g":"text","a":["-nc","{a:1,\"b\":2,(\"c\"+\"d\"):3,\"e\\(1)\":4,@base64 \"x\":5}"],"o":"{\"a\":1,\"b\":2,\"cd\":3,\"e1\":4,\"x\":5}\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}|{a,b:2}"],"o":"{\"a\":1,\"b\":2}\n","c":0}
+{"g":"text","a":["-nc","{(1,2|tostring):(3,4)}"],"o":"{\"1\":3}\n{\"1\":4}\n{\"2\":3}\n{\"2\":4}\n","c":0}
+{"g":"control","a":["-nc","\"k\" as $k|{$k,x:1}"],"o":"{\"k\":\"k\",\"x\":1}\n","c":0}
+{"g":"core","a":["-nc","{\"if\":1}|.if,{if:2}"],"o":"1\n{\"if\":2}\n","c":0}
+{"g":"core","a":["-nc","{$__loc__}"],"o":"{\"__loc__\":{\"file\":\"<top-level>\",\"line\":1}}\n","c":0}
+{"g":"core","a":["-nc","[1,2,3]|.[1:][0]"],"o":"2\n","c":0}
+{"g":"core","a":["-nc","[1,2,3]|.[:2]|length"],"o":"2\n","c":0}
+{"g":"core","a":["-nc","[1,2,3]|.[1.2]"],"o":"2\n","c":0}
+{"g":"lists","a":["-nc","[1,2,3]|limit(2;.[])"],"o":"1\n2\n","c":0}
+{"g":"control","a":["-nc","[1,2,3]|until(length<2;.[1:])"],"o":"[3]\n","c":0}
+{"g":"control","a":["-nc","[1|while(.<50;.*3)]"],"o":"[1,3,9,27]\n","c":0}
+{"g":"control","a":["-nc","[1|recurse(if .<3 then .+1 else empty end)]"],"o":"[1,2,3]\n","c":0}
+{"g":"control","a":["-nc","[2|recurse(.*.;.<100)]"],"o":"[2,4,16]\n","c":0}
+{"g":"control","a":["-nc","{\"a\":[{\"a\":[]}]}|[recurse(.a[]?)]|length"],"o":"2\n","c":0}
+{"g":"control","a":["-nc","isempty(empty),isempty(1),isempty(1,error(\"x\"))"],"o":"true\nfalse\nfalse\n","c":0}
+{"g":"regex","a":["-nc","[splits(\"a\")]?"],"o":"","c":0}
+{"g":"core","a":["-nc","input_filename"],"o":"null\n","c":0}
+{"g":"text","a":["-nc","\"1\"|tojson|fromjson"],"o":"\"1\"\n","c":0}
+{"g":"text","a":["-nc","[1,2]|join(\",\"),join(1)?"],"o":"\"1,2\"\n","c":0}
+{"g":"text","a":["-nc","[\"a\",\"b\"]|join(\", \")"],"o":"\"a, b\"\n","c":0}
+{"g":"text","a":["-nc","[]|join(\",\")"],"o":"\"\"\n","c":0}
+{"g":"text","a":["-nc","@json,@text"],"o":"\"null\"\n\"null\"\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":1}|del(.a),del(.b),del(.a,.b),del(.)"],"o":"{}\n{\"a\":1}\n{}\nnull\n","c":0}
+{"g":"paths","a":["-nc","[1,2,3,4]|del(.[0,2]),del(.[1:3]),del(.[]|select(.>2))"],"o":"[2,4]\n[1,4]\n[1,2]\n","c":0}
+{"g":"lists","a":["-nc","to_entries"],"o":"","c":5}
+{"g":"lists","a":["-nc","{}|to_entries"],"o":"[]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}|map_values(.+1),map_values(empty),map(.+1)"],"o":"{\"a\":2}\n{}\n[2]\n","c":0}
+{"g":"core","a":["-nc","[1,2]|map_values(select(.>1))"],"o":"[2]\n","c":0}
+{"g":"text","a":["-nc","tojson"],"o":"\"null\"\n","c":0}
+{"g":"lists","a":["-nc","[1,2,3]|add/length"],"o":"2\n","c":0}
+{"g":"numbers","a":["-nc","[1,2,3]|(add/length)|floor,ceil,round,sqrt"],"o":"2\n2\n2\n1.4142135623730951\n","c":0}
+{"g":"numbers","a":["-nc","-1.5|floor,ceil,round,trunc,fabs"],"o":"-2\n-1\n-2\n-1\n1.5\n","c":0}
+{"g":"lists","a":["-nc","[[1,2],[1]]|sort,max"],"o":"[[1],[1,2]]\n[1,2]\n","c":0}
+{"g":"lists","a":["-nc","{\"a\":2,\"b\":1}|sort_by(.a)?"],"o":"","c":0}
+{"g":"control","a":["-nc","\"x\"|error?"],"o":"","c":0}
+{"g":"text","a":["-nc","ascii_downcase"],"o":"","c":5}
+{"g":"control","a":["-nc","try (1|keys) catch ."],"o":"\"number (1) has no keys\"\n","c":0}
+{"g":"control","a":["-nc","try (\"a\"+1) catch ."],"o":"\"string (\\\"a\\\") and number (1) cannot be added\"\n","c":0}
+{"g":"control","a":["-nc","try ({}-1) catch ."],"o":"\"object ({}) and number (1) cannot be subtracted\"\n","c":0}
+{"g":"control","a":["-nc","try ([]|implode) catch ."],"o":"\"\"\n","c":0}
+{"g":"paths","a":["-nc","getpath([\"a\",\"b\"]),setpath([\"a\",1];2),delpaths([[\"a\"]])"],"o":"null\n{\"a\":[null,2]}\nnull\n","c":0}
+{"g":"paths","a":["-nc","{\"a\":[1,2,3]}|delpaths([[\"a\",0],[\"a\",2]])"],"o":"{\"a\":[2]}\n","c":0}
+{"g":"lists","a":["-nc","{\"a\":[1,2,3]}|to_entries"],"o":"[{\"key\":\"a\",\"value\":[1,2,3]}]\n","c":0}
+{"g":"core","a":["-nc","{\"a\":1}*2"],"o":"","c":5}
+{"g":"values","i":"\"\\ud800x\"","a":["."],"o":"","c":5}
+"###

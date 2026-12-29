@@ -1,0 +1,26 @@
+Package {
+    name: "bjq"
+    version: "1.0.0"
+    toolchain: "0.0.26"
+    entry: "bjq.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "btelemetry"
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            caps: [.Clock, .Env, .Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "bsafe"
+            source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }
+            caps: [.Fs]
+        }
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

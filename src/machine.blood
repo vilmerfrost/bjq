@@ -1,0 +1,526 @@
+namespace bjq
+
+// Runs the code of `compile.blood`. The design is that of jq's own machine: a stack of values, frames for
+// functions, and a stack of forks. Going back to a fork restores the stack, the frame and the path as they
+// were, and takes the next result from there. Nothing recurses, so long loops need no native stack.
+
+/// What the host sees. After `Out` and `Ask` it goes on with `next` or `answer`.
+@derive(Copy)
+pub enum Event { Out { v: Val }, Done, Failed { v: Val }, Ask { what: Need, v: Val } }
+
+@derive(Copy)
+struct Cell { v: Val, below: u32 }
+
+@derive(Copy)
+struct Frame { env: u32, caller: u32, ret: u32, vars: u32, args: u32 }
+
+/// Code and the frame that it belongs to.
+@derive(Copy)
+struct Bound { f: u32, env: u32 }
+
+@derive(Copy)
+enum ForkKind { Plain, Try, TryEnd, Else, Alt, Label { id: u64 }, EachItem { id: u32, i: u32 }, EachEntry { id: u32, i: u32 }, Range { x: f64, to: f64 } }
+
+@derive(Copy)
+struct Fork {
+    kind: ForkKind, pc: u32,
+    top: u32, cells: u32, frame: u32, frames: u32, vars: u32, args: u32, depth: u32,
+    /// The path at this fork, in `tracks`, or `NONE` outside of `path()`.
+    track: u32,
+}
+
+@derive(Copy)
+struct Track { path: Val, seen: Val }
+
+pub struct Machine {
+    prog: Program,
+    cells: Vec<Cell> = [], frames: Vec<Frame> = [], vars: Vec<Val> = [], args: Vec<Bound> = [], forks: Vec<Fork> = [], tracks: Vec<Track> = [],
+    pc: u32 = 0, top: u32 = NONE, frame: u32 = 0,
+    /// Below these marks a fork still needs what is there.
+    held_cells: u32 = 0, held_frames: u32 = 0,
+    /// The path of the value on top, or null outside of `path()`, and the value that it leads to. While `depth`
+    /// is above zero, paths are left alone.
+    path: Val = .Null, seen: Val = .Null, depth: u32 = 0,
+    labels: u64 = 0,
+    patterns: Patterns = Patterns {},
+    /// Heap size that starts a collection.
+    limit: u64 = COLLECT_AT,
+}
+
+const COLLECT_AT: u64 = 100_663_296
+
+pub fn Machine.new(move prog: Program) -> Machine { Machine { prog: move prog } }
+
+/// Starts over with `v` as the input.
+pub fn Machine.start(mut m: Machine, v: Val) {
+    m.cells.clear()
+    m.frames.clear()
+    m.vars.clear()
+    m.args.clear()
+    m.forks.clear()
+    m.tracks.clear()
+    m.top = NONE
+    m.pc = 1
+    m.held_cells = 0
+    m.held_frames = 0
+    m.path = .Null
+    m.depth = 0
+    m.limit = COLLECT_AT
+    m.frames.push(Frame { env: 0, caller: 0, ret: 0, vars: 0, args: 0 })
+    m.frame = 0
+    for _ in 0..m.prog.funcs[0].vars { m.vars.push(.Null) }
+    m.push(v)
+}
+
+/// Runs to the next event.
+pub fn Machine.run(mut m: Machine, mut h: Heap) -> Event {
+    loop {
+        try { return m.exec(mut h)? } catch { Raised { v } => if !m.caught(v) { return .Failed { v } } }
+    }
+}
+
+/// Goes on after `Out`.
+pub fn Machine.next(mut m: Machine, mut h: Heap) -> Event {
+    if !m.back(mut h) { return .Done }
+    m.run(mut h)
+}
+
+/// Goes on after `Ask` with the value that the host gives.
+pub fn Machine.answer(mut m: Machine, v: Val, mut h: Heap) -> Event {
+    m.push(v)
+    m.run(mut h)
+}
+
+/// Goes on after `Ask` with an error.
+pub fn Machine.refuse(mut m: Machine, v: Val, mut h: Heap) -> Event {
+    if !m.caught(v) { return .Failed { v } }
+    m.run(mut h)
+}
+
+// ---- Stack ----
+
+@inline
+fn Machine.push(mut m: Machine, v: Val) {
+    m.cells.push(Cell { v, below: m.top })
+    m.top = (m.cells.len() - 1).to_u32()
+}
+
+@inline
+fn Machine.pop(mut m: Machine) -> Val {
+    let c = m.cells[m.top.to_u64()]
+    if m.top + 1 == m.cells.len().to_u32() && m.top >= m.held_cells { m.cells.truncate(m.top.to_u64()) }
+    m.top = c.below
+    c.v
+}
+
+@inline
+fn Machine.peek(m: Machine) -> Val { m.cells[m.top.to_u64()].v }
+
+/// Replaces the value on top.
+@inline
+fn Machine.swap(mut m: Machine, v: Val) { let _ = m.pop(); m.push(v) }
+
+@inline
+fn Machine.var_at(m: Machine, up: u32, at: u32) -> u64 {
+    let f = m.frame
+    for _ in 0..up { f = m.frames[f.to_u64()].env }
+    (m.frames[f.to_u64()].vars + at).to_u64()
+}
+
+// ---- Forks ----
+
+fn Machine.fork(mut m: Machine, kind: ForkKind, pc: u32) {
+    let track = NONE
+    if !(m.path is .Null) { track = m.tracks.len().to_u32(); m.tracks.push(Track { path: m.path, seen: m.seen }) }
+    m.forks.push(Fork {
+        kind, pc, top: m.top, cells: m.cells.len().to_u32(), frame: m.frame, frames: m.frames.len().to_u32(),
+        vars: m.vars.len().to_u32(), args: m.args.len().to_u32(), depth: m.depth, track,
+    })
+    m.held_cells = m.cells.len().to_u32()
+    m.held_frames = m.frames.len().to_u32()
+}
+
+fn Machine.hold(mut m: Machine) {
+    if m.forks.is_empty() { m.held_cells = 0; m.held_frames = 0; return }
+    let f = m.forks[m.forks.len() - 1]
+    m.held_cells = f.cells
+    m.held_frames = f.frames
+}
+
+fn Machine.restore(mut m: Machine, f: Fork) {
+    m.cells.truncate(f.cells.to_u64())
+    m.frames.truncate(f.frames.to_u64())
+    m.vars.truncate(f.vars.to_u64())
+    m.args.truncate(f.args.to_u64())
+    m.top = f.top
+    m.frame = f.frame
+    if f.track == NONE { m.path = .Null } else {
+        let t = m.tracks[f.track.to_u64()]
+        m.tracks.truncate(f.track.to_u64())
+        m.path = t.path
+        m.seen = t.seen
+    }
+    m.depth = f.depth
+    m.pc = f.pc
+    m.hold()
+}
+
+/// Goes to the last fork that has something left. False when there is none.
+fn Machine.back(mut m: Machine, mut h: Heap) -> bool {
+    loop {
+        let n = m.forks.len()
+        if n == 0 { return false }
+        let f = m.forks[n - 1]
+        m.forks.truncate(n - 1)
+        match f.kind {
+            .Plain | .Alt => { m.restore(f); return true },
+            .EachItem { id, i } => { m.restore(f); m.each(.Arr { id }, i, mut h); return true },
+            .EachEntry { id, i } => { m.restore(f); m.each(.Obj { id }, i, mut h); return true },
+            .Range { x, to } => { m.restore(f); m.range(x, to); return true },
+            _ => (),
+        }
+    }
+}
+
+/// Finds the handler of an error. Marks left by a finished `try` tell that the error comes from what follows it.
+fn Machine.caught(mut m: Machine, v: Val) -> bool {
+    let skip: u64 = 0
+    loop {
+        let n = m.forks.len()
+        if n == 0 { return false }
+        let f = m.forks[n - 1]
+        m.forks.truncate(n - 1)
+        match f.kind {
+            .TryEnd => skip += 1,
+            .Try | .Else if skip > 0 => skip -= 1,
+            .Try => { m.restore(f); m.swap(v); return true },
+            .Else => { m.restore(f); return true },
+            _ => (),
+        }
+    }
+}
+
+/// Drops the forks down to and with the label `id`.
+fn Machine.cut(mut m: Machine, id: u64) {
+    while m.forks.len() > 0 {
+        let f = m.forks[m.forks.len() - 1]
+        m.forks.truncate(m.forks.len() - 1)
+        if f.kind is .Label { id: found } { if found == id { break } }
+    }
+    m.hold()
+}
+
+// ---- Generators ----
+
+fn Machine.track(mut m: Machine, key: Val, v: Val, mut h: Heap) {
+    if m.depth > 0 || !(m.path is .Arr { .. }) { return }
+    m.path = h.push(m.path, key)
+    m.seen = v
+}
+
+/// Pushes element `i` of `of` and leaves a fork for the next one.
+fn Machine.each(mut m: Machine, of: Val, i: u32, mut h: Heap) {
+    if i + 1 < h.len(of) {
+        let pc = m.pc
+        match of { .Obj { id } => m.fork(.EachEntry { id, i: i + 1 }, pc), .Arr { id } => m.fork(.EachItem { id, i: i + 1 }, pc), _ => () }
+    }
+    if of is .Obj { .. } {
+        let (k, v) = h.entry(of, i)
+        m.track(k, v, mut h)
+        m.push(v)
+    } else {
+        let v = h.at(of, i)
+        m.track(.Num { x: i.to_f64() }, v, mut h)
+        m.push(v)
+    }
+}
+
+fn Machine.range(mut m: Machine, x: f64, to: f64) {
+    if x + 1.0 < to { let pc = m.pc; m.fork(.Range { x: x + 1.0, to }, pc) }
+    m.push(.Num { x })
+}
+
+// ---- Paths ----
+
+fn identical(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { b: x }, .Bool { b: y }) => x == y,
+        (.Num { x }, .Num { x: y }) => x.to_bits() == y.to_bits(),
+        (.Str { at, len }, .Str { at: at2, len: len2 }) | (.Lit { at, len }, .Lit { at: at2, len: len2 }) => at == at2 && len == len2,
+        (.Arr { id }, .Arr { id: id2 }) | (.Obj { id }, .Obj { id: id2 }) => id == id2,
+        _ => false,
+    }
+}
+
+/// Whether the path still leads to `v`.
+@inline
+fn Machine.on_path(m: Machine, v: Val) -> bool { m.depth > 0 || !(m.path is .Arr { .. }) || identical(v, m.seen) }
+
+@cold
+fn off_path(what: str, mut h: Heap) -> Raised { let t = "Invalid path expression $what"; h.raise(t) }
+
+fn Machine.access(mut m: Machine, of: Val, key: Val, mut h: Heap) fails { Raised } {
+    if !m.on_path(of) {
+        let t = "near attempt to access element ${h.short(key)} of ${h.short(of)}"
+        fail off_path(t, mut h)
+    }
+    let v = h.index(of, key)?
+    m.track(key, v, mut h)
+    m.push(v)
+}
+
+fn Machine.path_end(mut m: Machine, mut h: Heap) fails { Raised } {
+    let v = m.pop()
+    if !m.on_path(v) { let t = "with result ${h.short(v)}"; fail off_path(t, mut h) }
+    let done = m.path
+    m.path = m.pop()
+    m.seen = m.pop()
+    m.depth = h.num(m.pop()).to_u32()
+    m.push(done)
+}
+
+// ---- Calls ----
+
+fn Machine.bind(m: Machine, a: Arg) -> Bound {
+    match a {
+        .New { f, up } => { let env = m.frame; for _ in 0..up { env = m.frames[env.to_u64()].env }; Bound { f, env } },
+        .Pass { up, at } => { let env = m.frame; for _ in 0..up { env = m.frames[env.to_u64()].env }; m.args[(m.frames[env.to_u64()].args + at).to_u64()] },
+    }
+}
+
+fn Machine.leaves(m: Machine) -> bool {
+    let at = m.pc.to_u64()
+    loop {
+        match m.prog.code[at] { .Jump { to } => at = to.to_u64(), .Ret => return true, _ => return false }
+    }
+}
+
+fn Machine.enter(mut m: Machine, b: Bound, off: u32, n: u32) {
+    let ready: [Bound; 8] = [Bound { f: 0, env: 0 }; 8]
+    // A call at the very end of a function takes over its frame, so that a loop does not pile them up.
+    let last = m.frame > 0 && m.frame + 1 == m.frames.len().to_u32() && m.frame >= m.held_frames && b.env != m.frame && n <= 8 && m.leaves()
+    if last {
+        for i in 0..n { let a = m.bind(m.prog.args[(off + i).to_u64()]); if a.env == m.frame { last = false }; ready[i.to_u64()] = a }
+    }
+    let ret = m.pc
+    let caller = m.frame
+    if last {
+        let old = m.frames[m.frame.to_u64()]
+        ret = old.ret
+        caller = old.caller
+        m.frames.truncate(m.frame.to_u64())
+        m.vars.truncate(old.vars.to_u64())
+        m.args.truncate(old.args.to_u64())
+        let args = m.args.len().to_u32()
+        for i in 0..n { m.args.push(ready[i.to_u64()]) }
+        m.frames.push(Frame { env: b.env, caller, ret, vars: m.vars.len().to_u32(), args })
+    } else {
+        let args = m.args.len().to_u32()
+        for i in 0..n { let a = m.bind(m.prog.args[(off + i).to_u64()]); m.args.push(a) }
+        m.frames.push(Frame { env: b.env, caller, ret, vars: m.vars.len().to_u32(), args })
+    }
+    let f = m.prog.funcs[b.f.to_u64()]
+    for _ in 0..f.vars { m.vars.push(.Null) }
+    m.frame = (m.frames.len() - 1).to_u32()
+    m.pc = f.entry
+}
+
+fn Machine.leave(mut m: Machine) {
+    let f = m.frames[m.frame.to_u64()]
+    if m.frame + 1 == m.frames.len().to_u32() && m.frame >= m.held_frames {
+        m.frames.truncate(m.frame.to_u64())
+        m.vars.truncate(f.vars.to_u64())
+        m.args.truncate(f.args.to_u64())
+    }
+    m.pc = f.ret
+    m.frame = f.caller
+}
+
+// ---- The loop ----
+
+fn Machine.exec(mut m: Machine, mut h: Heap) -> Event fails { Raised } {
+    loop {
+        let op = m.prog.code[m.pc.to_u64()]
+        m.pc += 1
+        match op {
+            .Field { key } => {
+                let of = m.pop()
+                if m.path is .Null {
+                    if of is .Obj { .. } { if key is .Str { .. } { m.push(h.get(of, key) ?? .Null); continue } }
+                }
+                m.access(of, key, mut h)?
+            },
+            .Dup => { let v = m.peek(); m.push(v) },
+            .Drop => { let _ = m.pop() },
+            .Down => m.depth += 1,
+            .Up => m.depth -= 1,
+            .Under => { let x = m.pop(); let v = m.pop(); m.push(x); m.push(v) },
+            .Const { v } => m.swap(v),
+            .Index => { let of = m.pop(); let key = m.pop(); m.access(of, key, mut h)? },
+            .Each => {
+                let of = m.pop()
+                if !m.on_path(of) { let t = "near attempt to iterate through ${h.short(of)}"; fail off_path(t, mut h) }
+                if !(of is .Arr { .. } | .Obj { .. }) { fail h.no_iteration(of) }
+                if h.len(of) == 0 { if !m.back(mut h) { return .Done }; continue }
+                m.each(of, 0, mut h)
+            },
+            .Jump { to } => m.pc = to,
+            .Fork { to } => m.fork(.Plain, to),
+            .Unless { to } => { let v = m.pop(); let c = m.pop(); m.push(v); if !truthy(c) { m.pc = to } },
+            .Back => {
+                if h.used() > m.limit || h.full { m.collect(mut h)? }
+                if !m.back(mut h) { return .Done }
+            },
+            .Store { at } => { let v = m.pop(); let i = m.var_at(0, at); m.vars[i] = v },
+            .Load { up, at } => { let v = m.vars[m.var_at(up, at)]; m.swap(v) },
+            .Take { at } => { let i = m.var_at(0, at); let v = m.vars[i]; m.vars[i] = .Null; m.swap(v) },
+            .Clear { at } => { let i = m.var_at(0, at); m.vars[i] = .Null },
+            .Math { op: o } => { let a = m.pop(); let b = m.pop(); let v = h.math(o, a, b)?; m.push(v) },
+            .MathWith { op: o, v: b } => { let a = m.pop(); let v = h.math(o, a, b)?; m.push(v) },
+            .List { at } => { let v = h.array([]); let i = m.var_at(0, at); m.vars[i] = v },
+            .Add { at } => {
+                let v = m.pop()
+                if m.vars[m.var_at(0, at)] is .Arr { id } { h.push_own(id, v) }
+                if h.used() > m.limit || h.full { m.collect(mut h)? }
+                if !m.back(mut h) { return .Done }
+            },
+            .Call { f, up, off, n } => {
+                if h.used() > m.limit || h.full { m.collect(mut h)? }
+                let b = m.bind(.New { f, up })
+                m.enter(b, off, n)
+            },
+            .Param { up, at } => { let b = m.bind(.Pass { up, at }); m.enter(b, 0, 0) },
+            .Ret => m.leave(),
+            .Emit => { let v = m.pop(); return .Out { v } },
+            .Native { f, n } => m.native(f, n, mut h)?,
+            .Ask { what } => {
+                let v = m.pop()
+                if what == Need.HaltError { let code = m.pop(); v = h.array([v, code]) }
+                return .Ask { what, v }
+            },
+            _ => m.rare(op, mut h)?,
+        }
+    }
+}
+
+fn Machine.native(mut m: Machine, f: Nat, n: u32, mut h: Heap) fails { Raised } {
+    let v = m.pop()
+    let a = if n > 0 { m.pop() } else { Val.Null }
+    let b = if n > 1 { m.pop() } else { Val.Null }
+    let c = if n > 2 { m.pop() } else { Val.Null }
+    let out = if f == Nat.Match { h.find_matches(mut m.patterns, v, a, b, truthy(c))? }
+    else if f == Nat.Fma { let (x, y, z) = (h.need_num(a)?, h.need_num(b)?, h.need_num(c)?); Val.Num { x: std.f64.fma(x, y, z) } }
+    else { h.native(f, v, a, b)? }
+    m.push(out)
+}
+
+fn Machine.rare(mut m: Machine, op: Code, mut h: Heap) fails { Raised } {
+    match op {
+        .Neg => { let v = m.pop(); let x = h.negate(v)?; m.push(x) },
+        .SliceKey => {
+            let v = m.pop()
+            let to = m.pop()
+            let from = m.pop()
+            let (s, e) = (h.str("start"), h.str("end"))
+            m.push(h.object_of([s, from, e, to]))
+            m.push(v)
+        },
+        .GetPath => {
+            let v = m.pop()
+            let path = m.pop()
+            if !m.on_path(v) { let t = "near attempt to access element ${h.short(path)} of ${h.short(v)}"; fail off_path(t, mut h) }
+            let x = h.get_path(v, path)?
+            if m.depth == 0 && m.path is .Arr { .. } { m.path = h.join_arrays(m.path, path); m.seen = x }
+            m.push(x)
+        },
+        .Try { to } => m.fork(.Try, to),
+        .TryEnd => { let pc = m.pc; m.fork(.TryEnd, pc) },
+        .Else { to } => m.fork(.Else, to),
+        .Alt { to, at } => { let i = m.var_at(0, at); m.vars[i] = .Null; m.fork(.Alt, to) },
+        .AltSome { at } => {
+            if truthy(m.peek()) { let i = m.var_at(0, at); m.vars[i] = .Bool { b: true } } else { m.pc = NOTHING }
+        },
+        // The left side has ended. When it gave a value, the right side stays out.
+        .AltRest { at } => if truthy(m.vars[m.var_at(0, at)]) { m.pc = NOTHING },
+        .Braces => { let v = m.pop(); m.push(h.object()); m.push(v) },
+        .Insert => {
+            let v = m.pop()
+            let x = m.pop()
+            let k = m.pop()
+            let o = m.pop()
+            if !(k is .Str { .. }) { let t = "Cannot use ${h.brief(k)} as object key"; fail h.raise(t) }
+            m.push(h.set(o, k, x))
+            m.push(v)
+        },
+        .Interp { n } => {
+            let _ = m.pop()
+            let out: Vec<u8> = []
+            for _ in 0..n { let part = m.pop(); out.push_bytes(h.text(part)) }
+            m.push(h.str(out))
+        },
+        .Format { fmt } => { let v = m.pop(); let x = h.format(fmt, v)?; m.push(x) },
+        .PathStart => {
+            let v = m.pop()
+            m.push(.Num { x: m.depth.to_f64() })
+            m.push(m.seen)
+            m.push(m.path)
+            m.path = h.array([])
+            m.seen = v
+            m.depth = 0
+            m.push(v)
+        },
+        .PathEnd => m.path_end(mut h)?,
+        .Label { at } => {
+            m.labels += 1
+            let i = m.var_at(0, at)
+            m.vars[i] = .Num { x: m.labels.to_f64() }
+            let pc = m.pc
+            m.fork(.Label { id: m.labels }, pc)
+        },
+        .Break { up, at } => { m.cut(h.num(m.vars[m.var_at(up, at)]).to_u64()); m.pc = NOTHING },
+        .Cut { at } => m.cut(h.num(m.vars[m.var_at(0, at)]).to_u64()),
+        .Range => {
+            let _ = m.pop()
+            let to = m.pop()
+            let from = m.pop()
+            if !is_num(from) || !is_num(to) { fail h.raise("Range bounds must be numeric") }
+            if h.num(from) < h.num(to) { m.range(h.num(from), h.num(to)) } else { m.pc = NOTHING }
+        },
+        _ => (),
+    }
+}
+
+/// Where a `Back` stands: the first instruction of every program.
+const NOTHING: u32 = 0
+
+// ---- Memory ----
+
+/// Copies what is still in use to a new heap.
+fn Machine.collect(mut m: Machine, mut h: Heap) fails { Raised } {
+    let g = h.mover()
+    for i in 0..m.cells.len() { let v = m.cells[i].v; m.cells[i].v = g.move_val(mut h, v) }
+    for i in 0..m.vars.len() { let v = m.vars[i]; m.vars[i] = g.move_val(mut h, v) }
+    for i in 0..m.forks.len() {
+        let f = m.forks[i]
+        match f.kind {
+            .EachItem { id, i: k } => if g.move_val(mut h, .Arr { id }) is .Arr { id: new } { m.forks[i].kind = .EachItem { id: new, i: k } },
+            .EachEntry { id, i: k } => if g.move_val(mut h, .Obj { id }) is .Obj { id: new } { m.forks[i].kind = .EachEntry { id: new, i: k } },
+            _ => (),
+        }
+    }
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        m.tracks[i] = Track { path: g.move_val(mut h, t.path), seen: g.move_val(mut h, t.seen) }
+    }
+    m.path = g.move_val(mut h, m.path)
+    m.seen = g.move_val(mut h, m.seen)
+    for v in h.waiting.clone() { let x = g.move_val(mut h, v); g.to.waiting.push(x) }
+    for v in h.kept.clone() { let x = g.move_val(mut h, v); g.to.kept.push(x) }
+    g.finish(mut h)
+    let over = h.full
+    let Mover { to, .. } = move g
+    h = move to
+    if over { fail h.raise("the text of the values takes over 4 GiB") }
+    m.limit = std.num.max(COLLECT_AT, h.used() * 3)
+}

@@ -1,0 +1,315 @@
+namespace bjq
+
+// `bjq schema`: what a file looks like, in a few tokens. Every value is folded into one shape, one input after
+// the other, so a file of any size takes the memory of its shape.
+
+struct Field { name: str, of: u32, seen: u64 = 1 }
+
+/// All that was seen at one place.
+struct Shape {
+    nulls: bool = false, bools: bool = false, ints: bool = false, floats: bool = false, texts: bool = false,
+    objects: u64 = 0, fields: Vec<Field> = [],
+    /// Field numbers by name, once there are many.
+    index: Map<str, u32> = Map.new(),
+    arrays: u64 = 0, item: u32 = NONE, shortest: u32 = 0, longest: u32 = 0,
+    /// Set when the keys are data, such as ids: then `item_of` is the shape of every value.
+    is_map: bool = false,
+}
+
+struct Shapes { all: Vec<Shape> = [] }
+
+fn Shapes.new_one(mut s: Shapes) -> u32 { s.all.push(Shape {}); (s.all.len() - 1).to_u32() }
+
+/// The number of the field `name`. `guess` is where it was in the object before.
+fn Shapes.field(mut s: Shapes, at: u32, name: str, guess: u64) -> (u64, bool) {
+    let i = at.to_u64()
+    let n = s.all[i].fields.len()
+    if guess < n { if s.all[i].fields[guess].name == name { return (guess, true) } }
+    if n <= 16 {
+        for k in 0..n { if s.all[i].fields[k].name == name { return (k, true) } }
+    } else {
+        if s.all[i].index.is_empty() { for k in 0..n { let key = s.all[i].fields[k].name.clone(); s.all[i].index.insert(key, k.to_u32()) } }
+        if s.all[i].index.lookup(name) is .Some(k) { return (k.to_u64(), true) }
+        s.all[i].index.insert(name.clone(), n.to_u32())
+    }
+    let of = s.new_one()
+    s.all[i].fields.push(Field { name: name.clone(), of })
+    (n, false)
+}
+
+fn Shapes.see_length(mut s: Shapes, i: u64, low: u32, high: u32, arrays: u64) {
+    s.all[i].shortest = if s.all[i].arrays == 0 { low } else { std.num.min(s.all[i].shortest, low) }
+    s.all[i].longest = std.num.max(s.all[i].longest, high)
+    s.all[i].arrays += arrays
+}
+
+fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) {
+    let i = at.to_u64()
+    match v {
+        .Null => s.all[i].nulls = true,
+        .Bool { .. } => s.all[i].bools = true,
+        .Num { x } => if x.trunc() == x { s.all[i].ints = true } else { s.all[i].floats = true },
+        .Lit { .. } => { if is_whole(h.text(v)) { s.all[i].ints = true } else { s.all[i].floats = true } },
+        .Str { .. } => s.all[i].texts = true,
+        .Arr { .. } => {
+            let n = h.len(v)
+            s.see_length(i, n, n, 1)
+            if n > 0 && s.all[i].item == NONE { let item = s.new_one(); s.all[i].item = item }
+            let item = s.all[i].item
+            for k in 0..n { let x = h.at(v, k); s.see(item, x, mut h) }
+        },
+        .Obj { .. } => {
+            s.all[i].objects += 1
+            for k in 0..h.len(v) {
+                let (key, x) = h.entry(v, k)
+                let (f, known) = s.field(at, h.as_text(key), k.to_u64())
+                if known { s.all[i].fields[f].seen += 1 }
+                let of = s.all[i].fields[f].of
+                s.see(of, x, mut h)
+            }
+        },
+    }
+}
+
+fn is_whole(text: [u8]) -> bool {
+    for c in text { if c == '.' || c == 'e' || c == 'E' { return false } }
+    true
+}
+
+/// Folds the shape `from` into the shape `to`.
+fn Shapes.merge(mut s: Shapes, to: u32, from: u32) {
+    let (a, b) = (to.to_u64(), from.to_u64())
+    if s.all[b].nulls { s.all[a].nulls = true }
+    if s.all[b].bools { s.all[a].bools = true }
+    if s.all[b].ints { s.all[a].ints = true }
+    if s.all[b].floats { s.all[a].floats = true }
+    if s.all[b].texts { s.all[a].texts = true }
+    if s.all[b].arrays > 0 {
+        let (low, high, n) = (s.all[b].shortest, s.all[b].longest, s.all[b].arrays)
+        s.see_length(a, low, high, n)
+        if s.all[b].item != NONE {
+            if s.all[a].item == NONE { let item = s.new_one(); s.all[a].item = item }
+            let (x, y) = (s.all[a].item, s.all[b].item)
+            s.merge(x, y)
+        }
+    }
+    s.all[a].objects += s.all[b].objects
+    for k in 0..s.all[b].fields.len() {
+        let (name, of, seen) = (s.all[b].fields[k].name.clone(), s.all[b].fields[k].of, s.all[b].fields[k].seen)
+        let (f, known) = s.field(to, name, k)
+        s.all[a].fields[f].seen = if known { s.all[a].fields[f].seen + seen } else { seen }
+        let into = s.all[a].fields[f].of
+        s.merge(into, of)
+    }
+}
+
+/// The kinds of a shape as bits, null aside.
+fn Shapes.kinds(s: Shapes, at: u32) -> u32 {
+    let i = at.to_u64()
+    (if s.all[i].bools { 1u32 } else { 0 }) | (if s.all[i].ints || s.all[i].floats { 2u32 } else { 0 }) | (if s.all[i].texts { 4u32 } else { 0 })
+        | (if s.all[i].arrays > 0 { 8u32 } else { 0 }) | (if s.all[i].objects > 0 { 16u32 } else { 0 })
+}
+
+/// Finds objects whose keys are data and gives their values one shape in common.
+fn Shapes.find_maps(mut s: Shapes, at: u32) {
+    let i = at.to_u64()
+    if s.all[i].item != NONE { let item = s.all[i].item; s.find_maps(item) }
+    let n = s.all[i].fields.len()
+    if s.all[i].is_map { return }
+    if n > 12 {
+        let kinds: u32 = 0
+        let (uniform, always) = (true, false)
+        for k in 0..n {
+            let this = s.kinds(s.all[i].fields[k].of)
+            if s.all[i].fields[k].seen == s.all[i].objects { always = true }
+            if this == 0 { continue }
+            if kinds == 0 { kinds = this }
+            if kinds != this { uniform = false; break }
+        }
+        let one = s.all[i].objects == 1
+        if uniform && ((one && (kinds >= 8 || n > 40)) || (!one && !always)) {
+            let of = s.new_one()
+            for k in 0..n { let from = s.all[i].fields[k].of; s.merge(of, from) }
+            s.all[i].fields = [Field { name: "", of, seen: n }]
+            s.all[i].is_map = true
+            s.find_maps(of)
+            return
+        }
+    }
+    for k in 0..n { let of = s.all[i].fields[k].of; s.find_maps(of) }
+}
+
+// ---- Text ----
+
+/// What a rendering may show.
+@derive(Copy)
+struct Limits { depth: u32, fields: u64 }
+
+fn push_name(mut out: str, name: str) {
+    let plain = name.len() > 0 && is_word_start(std.bytes.of_str(name)[0])
+    for c in std.bytes.of_str(name) { if !is_word(c) && c != '-' { plain = false } }
+    if plain && name.len() <= 40 { out.push(name); return }
+    let quoted: Vec<u8> = []
+    let text = std.bytes.of_str(name)
+    let end = char_offset(text, 40)
+    push_quoted(mut quoted, text[0..end], false)
+    if end < text.len() { let last = quoted.len() - 1; quoted.truncate(last); quoted.push_bytes("...\"") }
+    out.push(std.text.from_utf8_lossy(quoted))
+}
+
+fn Shapes.render(s: Shapes, at: u32, depth: u32, l: Limits, mut out: str) {
+    let i = at.to_u64()
+    let start = out.len()
+    let parts: u32 = 0
+    for (on, word) in [(s.all[i].bools, "bool"), (s.all[i].ints && !s.all[i].floats, "int"), (s.all[i].floats, if s.all[i].ints { "num" } else { "float" }), (s.all[i].texts, "str")] {
+        if on { if parts > 0 { out.push("|") }; out.push(word); parts += 1 }
+    }
+    if s.all[i].arrays > 0 {
+        if parts > 0 { out.push("|") }
+        parts += 1
+        s.render_array(i, depth, l, mut out)
+    }
+    if s.all[i].objects > 0 {
+        if parts > 0 { out.push("|") }
+        parts += 1
+        s.render_object(i, depth, l, mut out)
+    }
+    if !s.all[i].nulls { return }
+    if out.len() == start { out.push("null") } else if parts > 1 { out.push("|null") } else { out.push("?") }
+}
+
+fn Shapes.render_array(s: Shapes, i: u64, depth: u32, l: Limits, mut out: str) {
+    if s.all[i].item == NONE { out.push("[]"); return }
+    out.push("[")
+    if depth >= l.depth { out.push("...") } else { s.render(s.all[i].item, depth + 1, l, mut out) }
+    let (low, high) = (s.all[i].shortest, s.all[i].longest)
+    out.push(if low == high { " (len=$high)]" } else { " (len=$low..$high)]" })
+}
+
+fn Shapes.render_object(s: Shapes, i: u64, depth: u32, l: Limits, mut out: str) {
+    let n = s.all[i].fields.len()
+    if n == 0 { out.push("{}"); return }
+    if depth >= l.depth { out.push(if s.all[i].is_map { "{...}" } else { "{... $n keys}" }); return }
+    if s.all[i].is_map {
+        out.push("{<key>: ")
+        s.render(s.all[i].fields[0].of, depth + 1, l, mut out)
+        out.push(" (keys=${s.all[i].fields[0].seen})}")
+        return
+    }
+    out.push("{")
+    for k in 0..std.num.min(n, l.fields) {
+        if k > 0 { out.push(", ") }
+        push_name(mut out, s.all[i].fields[k].name)
+        out.push(if s.all[i].fields[k].seen < s.all[i].objects { "?: " } else { ": " })
+        s.render(s.all[i].fields[k].of, depth + 1, l, mut out)
+    }
+    if n > l.fields { out.push(", ... ${n - l.fields} more") }
+    out.push("}")
+}
+
+/// A careful guess at the tokens of a rendering: names in pieces of five letters, marks one by one.
+fn tokens(text: [u8]) -> u64 {
+    let (n, run, marks) = (0u64, 0u64, 0u64)
+    for c in text {
+        if is_word(c) || c >= 128 { if run % 5 == 0 { n += 1 }; run += 1; marks = 0 } else {
+            run = 0
+            if c != ' ' { if marks % 2 == 0 { n += 1 }; marks += 1 }
+        }
+    }
+    n
+}
+
+const TOKENS: u64 = 145
+
+/// The most detailed text that stays within the token limit.
+fn Shapes.text(s: Shapes, root: u32, most: u32, suffix: str) -> str {
+    let last = ""
+    for floor in [3u32, 2, 1, 0] {
+        for fields in [100u64, 24, 16, 12, 8, 6, 4] {
+            let depth = most
+            loop {
+                let out = ""
+                s.render(root, 0, Limits { depth, fields }, mut out)
+                out.push(suffix)
+                if tokens(out) <= TOKENS { return out }
+                last = out
+                if depth <= floor { break }
+                depth -= 1
+            }
+        }
+    }
+    last
+}
+
+// ---- JSON ----
+
+fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val {
+    let i = at.to_u64()
+    let kinds: Vec<Val> = []
+    let more: Vec<Val> = []
+    for (on, word) in [(s.all[i].nulls, "null"), (s.all[i].bools, "bool"), (s.all[i].ints, "int"), (s.all[i].floats, "float"), (s.all[i].texts, "str"), (s.all[i].arrays > 0, "array"), (s.all[i].objects > 0, "object")] {
+        if on { kinds.push(h.str(word)) }
+    }
+    if s.all[i].arrays > 0 {
+        more.push(h.str("len"))
+        more.push(h.array([.Num { x: s.all[i].shortest.to_f64() }, .Num { x: s.all[i].longest.to_f64() }]))
+        if s.all[i].item != NONE && depth < most { more.push(h.str("items")); more.push(s.to_json(s.all[i].item, depth + 1, most, mut h)) }
+    }
+    if s.all[i].objects > 0 {
+        let n = if s.all[i].is_map { s.all[i].fields[0].seen } else { s.all[i].fields.len() }
+        more.push(h.str("keys"))
+        more.push(.Num { x: n.to_f64() })
+        if depth < most && s.all[i].is_map { more.push(h.str("values")); more.push(s.to_json(s.all[i].fields[0].of, depth + 1, most, mut h)) }
+        if depth < most && !s.all[i].is_map {
+            let fields: Vec<Val> = []
+            let optional: Vec<Val> = []
+            for f in s.all[i].fields {
+                let name = h.str(f.name)
+                fields.push(name)
+                fields.push(s.to_json(f.of, depth + 1, most, mut h))
+                if f.seen < s.all[i].objects { optional.push(name) }
+            }
+            more.push(h.str("fields"))
+            more.push(h.object_of(fields))
+            if optional.len() > 0 { more.push(h.str("optional")); more.push(h.array(optional)) }
+        }
+    }
+    let kind = if kinds.len() == 1 { kinds[0] } else { h.array(kinds) }
+    let all: Vec<Val> = [h.str("type"), kind]
+    for v in more { all.push(v) }
+    h.object_of(all)
+}
+
+/// `bjq schema FILE`. Returns the exit status.
+pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = Heap.new()
+    let shapes = Shapes {}
+    let root = shapes.new_one()
+    let count: u64 = 0
+    let s = Source.new(o.files, o.syntax)
+    let bad: Option<BadInput> = .None
+    try {
+        loop {
+            if h.waiting.is_empty() { h.reset() }
+            let .Some(v) = s.read(mut h)? else { break }
+            shapes.see(root, v, mut h)
+            count += 1
+        }
+    } catch { BadInput { why, fenced, fatal } => bad = .Some(BadInput { why, fenced, fatal }) }
+    Source.close(move s)
+    if bad is .Some(b) { complain(": ${b.why}"); return if b.fenced { 3 } else if b.fatal { 5 } else { 2 } }
+    shapes.find_maps(root)
+    h.waiting.clear()
+    h.reset()
+    let out: Vec<u8> = []
+    if o.json {
+        let tree = shapes.to_json(root, 0, o.max_depth, mut h)
+        let (kn, ks) = (h.str("values"), h.str("schema"))
+        h.write_json(h.object_of([kn, .Num { x: count.to_f64() }, ks, tree]), COMPACT, mut out)
+    } else if count == 0 { out.push_bytes("(no values)") } else {
+        out.push_bytes(shapes.text(root, o.max_depth, if count > 1 { " (values=$count)" } else { "" }))
+    }
+    out.push('\n')
+    std.sys.Stdio.write_out(out)?
+    0
+}

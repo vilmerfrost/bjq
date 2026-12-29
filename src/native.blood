@@ -1,0 +1,874 @@
+namespace bjq
+
+// Built-in functions that are not worth writing in the language itself.
+
+@derive(Copy, Eq)
+pub enum Nat {
+    Not, Length, Utf8Length, Type, Keys, KeysUnsorted, Has, Contains, StartsWith, EndsWith, LtrimStr, RtrimStr,
+    Split, Join, Downcase, Upcase, ToString, ToNumber, ToBoolean, ToJson, FromJson, Sort, SortBy, GroupBy, UniqueBy, MaxBy, MinBy,
+    Unique, Min, Max, Reverse, Flatten, FlattenTo, AddUp, ToEntries, SetPath, DelPaths, Error, Explode, Implode,
+    Trim, Ltrim, Rtrim, Indices, Bsearch, Transpose, Match, Groups, Infinite, Nan, IsInfinite, IsNan, IsNormal,
+    Strftime, Strptime, Mktime, Gmtime, Frexp, Math1 { f: Fun1 }, Math2 { f: Fun2 }, Fma,
+}
+
+@derive(Copy, Eq)
+pub enum Fun1 {
+    Floor, Sqrt, Ceil, Round, Trunc, Fabs, Ln, Log2, Log10, Log1p, Exp, Exp2, Exp10, Expm1, Sin, Cos, Tan, Asin, Acos, Atan,
+    Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Cbrt, Rint, Significand, Logb,
+}
+
+@derive(Copy, Eq)
+pub enum Fun2 { Pow, Atan2, Fmin, Fmax, Fmod, Hypot, Copysign, Ldexp }
+
+pub fn native_named(w: str, n: u32) -> Option<Nat> {
+    if n == 0 {
+        if math_named(w) is .Some(f) { return .Some(.Math1 { f }) }
+        return .Some(match w {
+            "not" => .Not, "length" => .Length, "utf8bytelength" => .Utf8Length, "type" => .Type, "keys" => .Keys,
+            "keys_unsorted" => .KeysUnsorted, "ascii_downcase" => .Downcase, "ascii_upcase" => .Upcase, "tostring" => .ToString,
+            "tonumber" => .ToNumber, "toboolean" => .ToBoolean, "tojson" => .ToJson, "fromjson" => .FromJson, "sort" => .Sort,
+            "unique" => .Unique, "min" => .Min, "max" => .Max, "reverse" => .Reverse, "flatten" => .Flatten, "add" => .AddUp,
+            "to_entries" => .ToEntries, "error" => .Error, "explode" => .Explode, "implode" => .Implode, "trim" => .Trim,
+            "ltrim" => .Ltrim, "rtrim" => .Rtrim, "transpose" => .Transpose, "_groups" => .Groups, "infinite" => .Infinite,
+            "nan" => .Nan, "isinfinite" => .IsInfinite, "isnan" => .IsNan, "isnormal" => .IsNormal, "mktime" => .Mktime,
+            "gmtime" => .Gmtime, "frexp" => .Frexp,
+            _ => return .None,
+        })
+    }
+    if n == 1 {
+        return .Some(match w {
+            "has" => .Has, "contains" => .Contains, "startswith" => .StartsWith, "endswith" => .EndsWith, "ltrimstr" => .LtrimStr,
+            "rtrimstr" => .RtrimStr, "split" => .Split, "join" => .Join, "flatten" => .FlattenTo, "delpaths" => .DelPaths,
+            "_sort_by" => .SortBy, "_group_by" => .GroupBy, "_unique_by" => .UniqueBy, "_max_by" => .MaxBy, "_min_by" => .MinBy,
+            "_indices" => .Indices, "bsearch" => .Bsearch, "strftime" => .Strftime, "strptime" => .Strptime,
+            _ => return .None,
+        })
+    }
+    if n == 3 { return match w { "_match" => .Some(.Match), "fma" => .Some(.Fma), _ => .None } }
+    if n != 2 { return .None }
+    let f: Fun2 = match w {
+        "setpath" => return .Some(.SetPath),
+        "pow" => .Pow, "atan2" => .Atan2, "fmin" => .Fmin, "fmax" => .Fmax, "fmod" => .Fmod, "hypot" => .Hypot,
+        "copysign" => .Copysign, "ldexp" | "scalb" | "scalbln" => .Ldexp,
+        _ => return .None,
+    }
+    .Some(.Math2 { f })
+}
+
+fn math_named(w: str) -> Option<Fun1> {
+    .Some(match w {
+        "floor" => .Floor, "sqrt" => .Sqrt, "ceil" => .Ceil, "round" => .Round, "trunc" => .Trunc, "fabs" => .Fabs, "log" => .Ln,
+        "log2" => .Log2, "log10" => .Log10, "log1p" => .Log1p, "exp" => .Exp, "exp2" => .Exp2, "exp10" => .Exp10, "expm1" => .Expm1,
+        "sin" => .Sin, "cos" => .Cos, "tan" => .Tan, "asin" => .Asin, "acos" => .Acos, "atan" => .Atan, "sinh" => .Sinh,
+        "cosh" => .Cosh, "tanh" => .Tanh, "asinh" => .Asinh, "acosh" => .Acosh, "atanh" => .Atanh, "cbrt" => .Cbrt,
+        "nearbyint" | "rint" => .Rint, "significand" => .Significand, "logb" => .Logb,
+        _ => return .None,
+    })
+}
+
+// ---- Errors ----
+
+@cold
+pub fn Heap.raise(mut h: Heap, why: str) -> Raised { Raised { v: h.str(why) } }
+
+/// JSON text cut to what an error message can hold.
+fn Heap.short(h: Heap, v: Val) -> str {
+    let full: Vec<u8> = []
+    h.write_json(v, COMPACT, mut full)
+    if full.len() <= 29 { return std.text.from_utf8_lossy(full) }
+    let close = full[full.len() - 1]
+    let tail: u64 = if close == '"' || close == ']' || close == '}' { 1 } else { 0 }
+    let cut = 26 - tail
+    while cut > 0 && (full[cut] & 0xC0) == 0x80 { cut -= 1 }
+    let out = std.text.from_utf8_lossy(full.view_of()[0..cut])
+    out.push("...")
+    if tail == 1 { out.push(std.text.from_scalar(close.to_u32())) }
+    out
+}
+
+/// Kind and content, as in `string ("abc")`.
+pub fn Heap.brief(h: Heap, v: Val) -> str { "${kind_name(v)} (${h.short(v)})" }
+
+fn Heap.pair_error(mut h: Heap, a: Val, b: Val, why: str) -> Raised { let t = "${h.brief(a)} and ${h.brief(b)} $why"; h.raise(t) }
+fn Heap.kind_error(mut h: Heap, v: Val, why: str) -> Raised { let t = "${h.brief(v)} $why"; h.raise(t) }
+
+// ---- Access ----
+
+fn is_num(v: Val) -> bool { v is .Num { .. } | .Lit { .. } }
+
+/// The bounds that a slice key names, for `len` elements.
+fn Heap.bounds(mut h: Heap, key: Val, len: u64) -> (u64, u64) fails { Raised } {
+    let (a, b) = (h.field(key, "start") ?? .Null, h.field(key, "end") ?? .Null)
+    if h.len(key) != 2 || !(a is .Null || is_num(a)) || !(b is .Null || is_num(b)) { fail h.raise("Array/string slice indices must be integers") }
+    let n = len.to_f64()
+    let from = if a is .Null { 0.0 } else { h.num(a) }
+    let to = if b is .Null { n } else { h.num(b) }
+    if from < 0.0 { from += n }
+    if to < 0.0 { to += n }
+    from = if from.is_nan() || from < 0.0 { 0.0 } else if from > n { n } else { from.floor() }
+    to = if to.is_nan() || to > n { n } else if to < from { from } else { to.ceil() }
+    (from.to_u64(), std.num.max(from, to).to_u64())
+}
+
+fn chars(s: [u8]) -> u64 {
+    if std.bytes.is_ascii(s) { return s.len }
+    let n: u64 = 0
+    for c in s { if (c & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Where character `want` of `s` starts.
+fn char_offset(s: [u8], want: u64) -> u64 {
+    if std.bytes.is_ascii(s) { return std.num.min(want, s.len) }
+    let left = want
+    for i in 0..s.len { if (s[i] & 0xC0) != 0x80 { if left == 0 { return i }; left -= 1 } }
+    s.len
+}
+
+fn Heap.cut_text(mut h: Heap, s: Val, key: Val) -> Val fails { Raised } {
+    let .Str { at, len } = s else { return .Null }
+    let all = h.text(s)
+    let (from, to) = h.bounds(key, chars(all))?
+    let text = h.text(s)
+    let (a, b) = (char_offset(text, from), char_offset(text, to))
+    .Str { at: at + a.to_u32(), len: (b - a).to_u32() }
+}
+
+/// `of[key]`.
+pub fn Heap.index(mut h: Heap, of: Val, key: Val) -> Val fails { Raised } {
+    match (of, key) {
+        (.Obj { .. }, .Str { .. }) => return h.get(of, key) ?? .Null,
+        (.Null, .Str { .. } | .Num { .. } | .Lit { .. } | .Obj { .. }) => return .Null,
+        (.Arr { .. }, .Num { .. } | .Lit { .. }) => {
+            let x = h.num(key)
+            if x.is_nan() { return .Null }
+            let i = x.floor()
+            if i < 0.0 { i += h.len(of).to_f64() }
+            return if i < 0.0 || i >= h.len(of).to_f64() { .Null } else { h.at(of, i.to_u32()) }
+        },
+        (.Arr { .. }, .Obj { .. }) => { let (a, b) = h.bounds(key, h.len(of).to_u64())?; return h.part(of, a.to_u32(), b.to_u32()) },
+        (.Str { .. }, .Obj { .. }) => return h.cut_text(of, key)?,
+        (.Arr { .. }, .Arr { .. }) => return h.indices(of, key),
+        _ => (),
+    }
+    fail h.no_index(of, key)
+}
+
+@cold
+fn Heap.no_index(mut h: Heap, of: Val, key: Val) -> Raised { let t = "Cannot index ${kind_name(of)} with ${h.brief(key)}"; h.raise(t) }
+
+/// `of` with `v` at `key`.
+fn Heap.put_at(mut h: Heap, of: Val, key: Val, v: Val) -> Val fails { Raised } {
+    match (of, key) {
+        (.Obj { .. }, .Str { .. }) => return h.set(of, key, v),
+        (.Null, .Str { .. }) => { let o = h.object(); return h.set(o, key, v) },
+        (.Null | .Arr { .. }, .Num { .. } | .Lit { .. }) => {
+            let x = h.num(key)
+            if x.is_nan() { fail h.raise("Cannot set array element at NaN index") }
+            let i = x.trunc()
+            if i < 0.0 { i += h.len(of).to_f64() }
+            if i < 0.0 { fail h.raise("Out of bounds negative array index") }
+            if i > 536_870_911.0 { fail h.raise("Array index too large") }
+            let a = if of is .Null { h.array([]) } else { of }
+            return h.put(a, i.to_u32(), v)
+        },
+        (.Null | .Arr { .. }, .Obj { .. }) => {
+            let (from, to) = h.bounds(key, h.len(of).to_u64())?
+            if !(v is .Arr { .. }) { fail h.raise("A slice of an array can only be assigned another array") }
+            let all = h.items(of)
+            let out: Vec<Val> = Vec.with_capacity(all.len())
+            for i in 0..from { out.push(all[i]) }
+            for x in h.items(v) { out.push(x) }
+            for i in to..all.len() { out.push(all[i]) }
+            return h.array(out)
+        },
+        (.Str { .. }, .Obj { .. }) => { let _ = h.bounds(key, 0)?; fail h.raise("Cannot update string slices") },
+        (.Arr { .. }, .Arr { .. }) => fail h.raise("Cannot update field at array index of array"),
+        _ => (),
+    }
+    fail h.no_index(of, key)
+}
+
+pub fn Heap.has(mut h: Heap, of: Val, key: Val) -> bool fails { Raised } {
+    match (of, key) {
+        (.Null, _) => false,
+        (.Obj { .. }, .Str { .. }) => h.get(of, key).is_some(),
+        (.Arr { .. }, .Num { .. } | .Lit { .. }) => { let x = h.num(key); x >= 0.0 && x < h.len(of).to_f64() },
+        _ => { let t = "Cannot check whether ${kind_name(of)} has a ${kind_name(key)} key"; fail h.raise(t) },
+    }
+}
+
+// ---- Paths ----
+
+pub fn Heap.get_path(mut h: Heap, of: Val, path: Val) -> Val fails { Raised } {
+    if !(path is .Arr { .. }) { fail h.raise("Path must be specified as an array") }
+    h.check_path(path)?
+    let v = of
+    for i in 0..h.len(path) {
+        if v is .Null { return .Null }
+        let k = h.at(path, i)
+        v = h.index(v, k)?
+    }
+    v
+}
+
+fn Heap.check_path(mut h: Heap, path: Val) fails { Raised } { if h.len(path) > MAX_DEPTH { fail h.raise("Path too deep") } }
+
+fn Heap.set_path(mut h: Heap, of: Val, path: Val, i: u32, v: Val) -> Val fails { Raised } {
+    if i == h.len(path) { return v }
+    let k = h.at(path, i)
+    let inner = v
+    if i + 1 < h.len(path) { let sub = h.index(of, k)?; inner = h.set_path(sub, path, i + 1, v)? }
+    h.put_at(of, k, inner)?
+}
+
+fn Heap.del_paths(mut h: Heap, of: Val, paths: Val) -> Val fails { Raised } {
+    if !(paths is .Arr { .. }) { fail h.raise("Paths must be specified as an array") }
+    let all = h.items(paths)
+    for p in all { if !(p is .Arr { .. }) { let t = "Path must be specified as array, not ${kind_name(p)}"; fail h.raise(t) } }
+    for p in all { h.check_path(p)? }
+    all.sort_by({ (a: Val, b: Val) -> Ordering => h.cmp(a, b) })
+    h.del_sorted(of, all, 0)?
+}
+
+/// Deletes sorted paths that agree on the first `depth` keys, deeper ones before their parents.
+fn Heap.del_sorted(mut h: Heap, of: Val, paths: [Val], depth: u32) -> Val fails { Raised } {
+    if paths.len == 0 || of is .Null { return of }
+    if h.len(paths[0]) == depth { return .Null }
+    let out = of
+    let gone: Vec<Val> = []
+    let from: u64 = 0
+    while from < paths.len {
+        let key = h.at(paths[from], depth)
+        let to = from + 1
+        while to < paths.len { let k = h.at(paths[to], depth); if !h.equal(k, key) { break }; to += 1 }
+        if h.len(paths[from]) == depth + 1 { gone.push(key) } else {
+            let sub = h.index(out, key)?
+            if !(sub is .Null) { let left = h.del_sorted(sub, paths[from..to], depth + 1)?; out = h.put_at(out, key, left)? }
+        }
+        from = to
+    }
+    h.del_keys(out, gone)?
+}
+
+fn Heap.del_keys(mut h: Heap, of: Val, keys: Vec<Val>) -> Val fails { Raised } {
+    if keys.is_empty() { return of }
+    if of is .Obj { .. } {
+        for k in keys { if !(k is .Str { .. }) { let t = "Cannot delete ${kind_name(k)} field of object"; fail h.raise(t) } }
+        if keys.len() == 1 { return h.without(of, keys[0]) }
+        // The keys are sorted, so one pass with a binary search is enough.
+        let all = h.pairs(of)
+        let left: Vec<Val> = []
+        let i: u64 = 0
+        while i < all.len() {
+            if !h.find_sorted(keys, all[i]).0 { left.push(all[i]); left.push(all[i + 1]) }
+            i += 2
+        }
+        return h.object_of(left)
+    }
+    if !(of is .Arr { .. }) { let t = "Cannot delete fields from ${kind_name(of)}"; fail h.raise(t) }
+    let all = h.items(of)
+    // Every key counts on the array as it was before.
+    let drop: Vec<bool> = Vec.filled(all.len(), false)
+    for k in keys {
+        if k is .Obj { .. } {
+            let (from, to) = h.bounds(k, all.len())?
+            for i in from..to { drop[i] = true }
+            continue
+        }
+        if !is_num(k) { let t = "Cannot delete ${kind_name(k)} element of array"; fail h.raise(t) }
+        let i = h.num(k).floor()
+        if i < 0.0 { i += all.len().to_f64() }
+        if i >= 0.0 && i < all.len().to_f64() { drop[i.to_u64()] = true }
+    }
+    let left: Vec<Val> = []
+    for i in 0..all.len() { if !drop[i] { left.push(all[i]) } }
+    h.array(left)
+}
+
+/// Whether `v` is in a sorted list, and the place where it is or belongs.
+fn Heap.find_sorted(h: Heap, list: [Val], v: Val) -> (bool, u64) {
+    let (lo, hi) = (0u64, list.len)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match h.cmp(list[mid], v) { .Equal => return (true, mid), .Less => lo = mid + 1, .Greater => hi = mid }
+    }
+    (false, lo)
+}
+
+// ---- Arithmetic ----
+
+/// Fails when a comparison since the last call went deeper than it can. The order it gave means nothing then.
+fn Heap.check_order(mut h: Heap) fails { Raised } {
+    if !h.lost.load(.Relaxed) { return }
+    h.lost.store(false, .Relaxed)
+    fail h.raise("Comparison too deep")
+}
+
+pub fn Heap.math(mut h: Heap, op: Op, a: Val, b: Val) -> Val fails { Raised } {
+    if a is .Num { x } { if b is .Num { x: y } {
+        match op {
+            .Add => return .Num { x: x + y }, .Sub => return .Num { x: x - y }, .Mul => return .Num { x: x * y },
+            .Div => if y != 0.0 { return .Num { x: x / y } },
+            .Eq => return .Bool { b: x == y }, .Ne => return .Bool { b: x != y },
+            _ => (),
+        }
+    } }
+    let out: Val = match op {
+        .Add => h.add(a, b)?,
+        .Sub => h.subtract(a, b)?,
+        .Mul => h.multiply(a, b, 0)?,
+        .Div => h.divide(a, b)?,
+        .Mod => {
+            if !is_num(a) || !is_num(b) { fail h.pair_error(a, b, "cannot be divided (remainder)") }
+            let (x, y) = (h.num(a), h.num(b))
+            if x.is_nan() || y.is_nan() { return .Num { x: std.f64.NAN } }
+            let (i, j) = (x.to_i64(), y.to_i64())
+            if j == 0 { fail h.pair_error(a, b, "cannot be divided (remainder) because the divisor is zero") }
+            if j == -1 { return .Num { x: 0.0 } }
+            .Num { x: (i % j).to_f64() }
+        },
+        .Eq => .Bool { b: h.equal(a, b) },
+        .Ne => .Bool { b: !h.equal(a, b) },
+        .Lt => .Bool { b: h.cmp(a, b) is .Less },
+        .Le => .Bool { b: !(h.cmp(a, b) is .Greater) },
+        .Gt => .Bool { b: h.cmp(a, b) is .Greater },
+        .Ge => .Bool { b: !(h.cmp(a, b) is .Less) },
+    }
+    h.check_order()?
+    out
+}
+
+fn Heap.add(mut h: Heap, a: Val, b: Val) -> Val fails { Raised } {
+    match (a, b) {
+        (.Null, _) => b,
+        (_, .Null) => a,
+        (.Num { .. } | .Lit { .. }, .Num { .. } | .Lit { .. }) => .Num { x: h.num(a) + h.num(b) },
+        (.Str { .. }, .Str { .. }) => h.concat(a, b),
+        (.Arr { .. }, .Arr { .. }) => h.join_arrays(a, b),
+        (.Obj { .. }, .Obj { .. }) => {
+            if h.len(a) == 0 { return b }
+            let out = a
+            for i in 0..h.len(b) { let (k, v) = h.entry(b, i); out = h.set(out, k, v) }
+            out
+        },
+        _ => fail h.pair_error(a, b, "cannot be added"),
+    }
+}
+
+fn Heap.subtract(mut h: Heap, a: Val, b: Val) -> Val fails { Raised } {
+    if is_num(a) && is_num(b) { return .Num { x: h.num(a) - h.num(b) } }
+    if !(a is .Arr { .. }) || !(b is .Arr { .. }) { fail h.pair_error(a, b, "cannot be subtracted") }
+    let gone = h.items(b)
+    gone.sort_by({ (x: Val, y: Val) -> Ordering => h.cmp(x, y) })
+    let left: Vec<Val> = []
+    for v in h.items(a) { if !h.find_sorted(gone, v).0 { left.push(v) } }
+    h.array(left)
+}
+
+fn Heap.multiply(mut h: Heap, a: Val, b: Val, depth: u32) -> Val fails { Raised } {
+    if is_num(a) && is_num(b) { return .Num { x: h.num(a) * h.num(b) } }
+    if a is .Str { .. } && is_num(b) { return h.repeat(a, h.num(b))? }
+    if is_num(a) && b is .Str { .. } { return h.repeat(b, h.num(a))? }
+    if !(a is .Obj { .. }) || !(b is .Obj { .. }) { fail h.pair_error(a, b, "cannot be multiplied") }
+    if depth > MAX_DEPTH { fail h.raise("Object merge too deep") }
+    let out = a
+    for i in 0..h.len(b) {
+        let (k, v) = h.entry(b, i)
+        let new = v
+        if v is .Obj { .. } { if h.get(out, k) is .Some(old) { if old is .Obj { .. } { new = h.multiply(old, v, depth + 1)? } } }
+        out = h.set(out, k, new)
+    }
+    out
+}
+
+fn Heap.repeat(mut h: Heap, s: Val, times: f64) -> Val fails { Raised } {
+    if times.is_nan() || times < 0.0 { return .Null }
+    let .Str { at, len } = s else { return .Null }
+    let n = times.floor()
+    if n * len.to_f64() > 2_147_483_647.0 { fail h.raise("Repeat string result too long") }
+    let start = h.bytes.len()
+    for _ in 0..n.to_u64() { h.copy_bytes(at.to_u64(), len.to_u64()) }
+    h.str_tail(start)
+}
+
+fn Heap.divide(mut h: Heap, a: Val, b: Val) -> Val fails { Raised } {
+    if a is .Str { .. } && b is .Str { .. } { return h.split(a, b) }
+    if !is_num(a) || !is_num(b) { fail h.pair_error(a, b, "cannot be divided") }
+    let y = h.num(b)
+    if y == 0.0 { fail h.pair_error(a, b, "cannot be divided because the divisor is zero") }
+    .Num { x: h.num(a) / y }
+}
+
+pub fn Heap.negate(mut h: Heap, v: Val) -> Val fails { Raised } {
+    if v is .Num { x } { return .Num { x: 0.0 - x } }
+    let .Lit { at, len } = v else { fail h.kind_error(v, "cannot be negated") }
+    if h.num(v) == 0.0 { return .Num { x: 0.0 } }
+    if h.text(v)[0] == '-' { return .Lit { at: at + 1, len: len - 1 } }
+    let start = h.bytes.len()
+    h.bytes.push('-')
+    h.copy_bytes(at.to_u64(), len.to_u64())
+    let .Str { at: a, len: n } = h.str_tail(start) else { return v }
+    .Lit { at: a, len: n }
+}
+
+// ---- Text ----
+
+fn Heap.split(mut h: Heap, s: Val, sep: Val) -> Val {
+    let .Str { at, len } = s else { return .Null }
+    let (text, by) = (h.text(s), h.text(sep))
+    let out: Vec<Val> = []
+    if len == 0 { return h.array([]) }
+    let from: u64 = 0
+    if by.len == 0 {
+        while from < text.len { let n = scalar_at(text, from).1; out.push(.Str { at: at + from.to_u32(), len: n.to_u32() }); from += n }
+        return h.array(out)
+    }
+    loop {
+        let to = std.bytes.find(text, from, text.len, by)
+        out.push(.Str { at: at + from.to_u32(), len: (to - from).to_u32() })
+        if to + by.len > text.len || to == text.len { break }
+        from = to + by.len
+    }
+    h.array(out)
+}
+
+/// Text stays as it is, everything else becomes JSON.
+pub fn Heap.to_text(mut h: Heap, v: Val) -> Val {
+    if v is .Str { .. } { return v }
+    h.to_json(v)
+}
+
+pub fn Heap.to_json(mut h: Heap, v: Val) -> Val {
+    let out: Vec<u8> = []
+    h.write_json(v, COMPACT, mut out)
+    h.str(out)
+}
+
+fn Heap.join(mut h: Heap, list: Val, sep: Val) -> Val fails { Raised } {
+    let items = h.values_of(list)?
+    if items.is_empty() { return h.str("") }
+    if !(sep is .Str { .. } | .Null) && items.len() > 0 { let e = h.str(""); let _ = h.add(e, sep)? }
+    let out: Vec<u8> = []
+    for i in 0..items.len() {
+        if i > 0 { out.push_bytes(h.text(sep)) }
+        match items[i] {
+            .Null => (),
+            .Str { .. } => out.push_bytes(h.text(items[i])),
+            .Arr { .. } | .Obj { .. } => { let left = h.str(out); fail h.pair_error(left, items[i], "cannot be added") },
+            _ => h.write_json(items[i], COMPACT, mut out),
+        }
+    }
+    h.str(out)
+}
+
+fn Heap.recase(mut h: Heap, s: Val, up: bool) -> Val fails { Raised } {
+    if !(s is .Str { .. }) { fail h.raise("explode input must be a string") }
+    let out = h.text(s).to_vec()
+    for i in 0..out.len() {
+        let c = out[i]
+        if up { if c >= 'a' && c <= 'z' { out[i] = c - 32 } } else if c >= 'A' && c <= 'Z' { out[i] = c + 32 }
+    }
+    h.str(out)
+}
+
+/// White space as Unicode has it.
+fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+fn Heap.trimmed(mut h: Heap, s: Val, side: Nat) -> Val fails { Raised } {
+    let .Str { at, len } = s else { fail h.raise("trim input must be a string") }
+    let t = h.text(s)
+    let (from, to) = (0u64, t.len)
+    while side != Nat.Rtrim && from < to {
+        let (c, n) = scalar_at(t, from)
+        if !is_white(c) { break }
+        from += n
+    }
+    while side != Nat.Ltrim && to > from {
+        let last = to - 1
+        while last > from && (t[last] & 0xC0) == 0x80 { last -= 1 }
+        if !is_white(scalar_at(t, last).0) { break }
+        to = last
+    }
+    if to - from == len.to_u64() { return s }
+    .Str { at: at + from.to_u32(), len: (to - from).to_u32() }
+}
+
+fn Heap.implode(mut h: Heap, list: Val) -> Val fails { Raised } {
+    if !(list is .Arr { .. }) { fail h.raise("implode input must be an array") }
+    let out: Vec<u8> = []
+    for v in h.items(list) {
+        if !is_num(v) || h.num(v).is_nan() { fail h.kind_error(v, "can't be imploded, unicode codepoint needs to be numeric") }
+        let x = h.num(v)
+        push_scalar(mut out, if x < 0.0 || x > 1_114_111.0 { 0xFFFD } else { x.to_u32() })
+    }
+    h.str(out)
+}
+
+fn Heap.from_json(mut h: Heap, s: Val) -> Val fails { Raised } {
+    if !(s is .Str { .. }) { fail h.kind_error(s, "only strings can be parsed") }
+    let text = h.text(s).to_vec()
+    let at: u64 = 0
+    skip_space(text, mut at)
+    if at == text.len() { return .Null }
+    let shown = std.text.from_utf8_lossy(text)
+    let v = try { h.read_json(text, mut at, true)? } catch {
+        BadJson { at: _, why, more } => {
+            let t = "$why${if more || why.starts_with("Invalid") { " at EOF" } else { "" }} at line 1, column ${text.len()} (while parsing '$shown')"
+            fail h.raise(t)
+        },
+    }
+    skip_space(text, mut at)
+    if at < text.len() { let t = "Unexpected extra JSON values (while parsing '$shown')"; fail h.raise(t) }
+    v
+}
+
+/// Places where `part` starts in `of`: a list in a list, a value in a list, or text in text.
+fn Heap.indices(mut h: Heap, of: Val, part: Val) -> Val {
+    let out: Vec<Val> = []
+    let all = h.items(of)
+    if part is .Arr { .. } {
+        let want = h.items(part)
+        if want.is_empty() || all.len() < want.len() { return h.array([]) }
+        for i in 0..=all.len() - want.len() {
+            let same = for k in 0..want.len() { if !h.equal(all[i + k], want[k]) { break false } } else { true }
+            if same { out.push(.Num { x: i.to_f64() }) }
+        }
+    } else { for i in 0..all.len() { if h.equal(all[i], part) { out.push(.Num { x: i.to_f64() }) } } }
+    h.array(out)
+}
+
+fn Heap.places(mut h: Heap, of: Val, part: Val) -> Val fails { Raised } {
+    if of is .Arr { .. } { return h.indices(of, part) }
+    if !(of is .Str { .. }) || !(part is .Str { .. }) { return h.index(of, part)? }
+    let (text, want) = (h.text(of), h.text(part))
+    let out: Vec<Val> = []
+    let (at, seen, count) = (0u64, 0u64, 0u64)
+    while want.len > 0 && at < text.len {
+        let i = std.bytes.find(text, at, text.len, want)
+        if i + want.len > text.len { break }
+        count += chars(text[seen..i])
+        seen = i
+        out.push(.Num { x: count.to_f64() })
+        at = i + 1
+    }
+    h.array(out)
+}
+
+// ---- Collections ----
+
+fn Heap.values_of(mut h: Heap, v: Val) -> Vec<Val> fails { Raised } {
+    match v {
+        .Arr { .. } => h.items(v),
+        .Obj { .. } => { let out: Vec<Val> = []; let p = h.pairs(v); let i: u64 = 1; while i < p.len() { out.push(p[i]); i += 2 }; out },
+        _ => fail h.no_iteration(v),
+    }
+}
+
+@cold
+pub fn Heap.no_iteration(mut h: Heap, v: Val) -> Raised { let t = "Cannot iterate over ${h.brief(v)}"; h.raise(t) }
+
+fn Heap.need_array(mut h: Heap, v: Val) -> Vec<Val> fails { Raised } {
+    if !(v is .Arr { .. }) { fail h.kind_error(v, "cannot be sorted, as it is not an array") }
+    h.items(v)
+}
+
+/// The order of the keys, equal ones as they come.
+fn Heap.order(h: Heap, keys: Vec<Val>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { out.push(i.to_u32()) }
+    out.sort_by({ (a: u32, b: u32) -> Ordering => h.cmp(keys[a.to_u64()], keys[b.to_u64()]) })
+    out
+}
+
+fn Heap.by_keys(mut h: Heap, f: Nat, list: Val, keys: Val) -> Val fails { Raised } {
+    if !(list is .Arr { .. }) { fail h.pair_error(list, keys, "cannot be sorted, as they are not both arrays") }
+    let (items, by) = (h.items(list), h.items(keys))
+    if f == Nat.MaxBy || f == Nat.MinBy {
+        if items.is_empty() { return .Null }
+        let best: u64 = 0
+        for i in 1..items.len() {
+            let c = h.cmp(by[i], by[best])
+            if if f == Nat.MaxBy { !(c is .Less) } else { c is .Less } { best = i }
+        }
+        return items[best]
+    }
+    let order = h.order(by)
+    let out: Vec<Val> = []
+    if f == Nat.SortBy { for i in order { out.push(items[i.to_u64()]) }; return h.array(out) }
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && h.equal(by[order[from].to_u64()], by[order[to].to_u64()]) { to += 1 }
+        if f == Nat.UniqueBy { out.push(items[order[from].to_u64()]) } else {
+            let group: Vec<Val> = []
+            for i in from..to { group.push(items[order[i].to_u64()]) }
+            out.push(h.array(group))
+        }
+        from = to
+    }
+    h.array(out)
+}
+
+fn Heap.flatten(mut h: Heap, list: Val, depth: f64, mut out: Vec<Val>) fails { Raised } {
+    for v in h.values_of(list)? { if v is .Arr { .. } && depth > 0.0 { h.flatten(v, depth - 1.0, mut out)? } else { out.push(v) } }
+}
+
+fn Heap.add_up(mut h: Heap, list: Val) -> Val fails { Raised } {
+    let items = h.values_of(list)?
+    let text = items.len() > 0
+    for v in items { if !(v is .Str { .. }) { text = false; break } }
+    if text {
+        let start = h.bytes.len()
+        for v in items { if v is .Str { at, len } { h.copy_bytes(at.to_u64(), len.to_u64()) } }
+        return h.str_tail(start)
+    }
+    let total: Val = .Null
+    for v in items { total = h.add(total, v)? }
+    total
+}
+
+fn Heap.contains(mut h: Heap, a: Val, b: Val, depth: u32) -> bool fails { Raised } {
+    if depth > MAX_DEPTH { fail h.raise("Containment check too deep") }
+    match (a, b) {
+        (.Obj { .. }, .Obj { .. }) => {
+            for i in 0..h.len(b) {
+                let (k, want) = h.entry(b, i)
+                let .Some(have) = h.get(a, k) else { return false }
+                if !h.contains(have, want, depth + 1)? { return false }
+            }
+            true
+        },
+        (.Arr { .. }, .Arr { .. }) => {
+            let have = h.items(a)
+            for want in h.items(b) {
+                let found = for v in have { if rank(v) == rank(want) || (v is .Bool { .. } && want is .Bool { .. }) { if h.contains(v, want, depth + 1)? { break true } } } else { false }
+                if !found { return false }
+            }
+            true
+        },
+        (.Str { .. }, .Str { .. }) => {
+            let (text, want) = (h.text(a), h.text(b))
+            want.len == 0 || (want.len <= text.len && std.bytes.find(text, 0, text.len, want) + want.len <= text.len)
+        },
+        _ => {
+            if kind_name(a) != kind_name(b) { fail h.pair_error(a, b, "cannot have their containment checked") }
+            h.equal(a, b)
+        },
+    }
+}
+
+fn Heap.entries(mut h: Heap, v: Val) -> Val fails { Raised } {
+    if !(v is .Obj { .. } | .Arr { .. }) { fail h.kind_error(v, "has no keys") }
+    let (key, value) = (h.str("key"), h.str("value"))
+    let out: Vec<Val> = []
+    for i in 0..h.len(v) {
+        let (k, x) = if v is .Obj { .. } { h.entry(v, i) } else { (Val.Num { x: i.to_f64() }, h.at(v, i)) }
+        out.push(h.object_of([key, k, value, x]))
+    }
+    h.array(out)
+}
+
+fn Heap.keys(mut h: Heap, v: Val, sorted: bool) -> Val fails { Raised } {
+    let out: Vec<Val> = []
+    match v {
+        .Arr { .. } => for i in 0..h.len(v) { out.push(.Num { x: i.to_f64() }) },
+        .Obj { .. } => if sorted { for i in h.sorted(v) { out.push(h.entry(v, i).0) } } else { for i in 0..h.len(v) { out.push(h.entry(v, i).0) } },
+        _ => fail h.kind_error(v, "has no keys"),
+    }
+    h.array(out)
+}
+
+fn Heap.transpose(mut h: Heap, v: Val) -> Val fails { Raised } {
+    let rows = h.values_of(v)?
+    let width: u32 = 0
+    for r in rows {
+        if !(r is .Arr { .. } | .Null) { let zero: Val = .Num { x: 0.0 }; fail h.no_index(r, zero) }
+        width = std.num.max(width, h.len(r))
+    }
+    let out: Vec<Val> = []
+    for i in 0..width {
+        let column: Vec<Val> = []
+        for r in rows { column.push(h.at(r, i)) }
+        out.push(h.array(column))
+    }
+    h.array(out)
+}
+
+fn Heap.length(mut h: Heap, v: Val) -> Val fails { Raised } {
+    match v {
+        .Null => .Num { x: 0.0 },
+        .Str { .. } => .Num { x: chars(h.text(v)).to_f64() },
+        .Arr { .. } | .Obj { .. } => .Num { x: h.len(v).to_f64() },
+        .Num { x } => .Num { x: x.abs() },
+        .Lit { .. } => if h.text(v)[0] == '-' { h.negate(v)? } else { v },
+        .Bool { .. } => fail h.kind_error(v, "has no length"),
+    }
+}
+
+// ---- Dispatch ----
+
+fn yes(b: bool) -> Val { .Bool { b } }
+
+fn Heap.both_text(mut h: Heap, a: Val, b: Val, name: str) fails { Raised } {
+    if !(a is .Str { .. }) || !(b is .Str { .. }) { let t = "$name() requires string inputs"; fail h.raise(t) }
+}
+
+pub fn Heap.native(mut h: Heap, f: Nat, v: Val, a: Val, b: Val) -> Val fails { Raised } {
+    let out = h.native_first(f, v, a, b)?
+    h.check_order()?
+    out
+}
+
+fn Heap.native_first(mut h: Heap, f: Nat, v: Val, a: Val, b: Val) -> Val fails { Raised } {
+    match f {
+        .Not => yes(!truthy(v)),
+        .Length => h.length(v)?,
+        .Utf8Length => if v is .Str { len, .. } { .Num { x: len.to_f64() } } else { fail h.kind_error(v, "only strings have UTF-8 byte length") },
+        .Type => h.str(kind_name(v)),
+        .Keys => h.keys(v, true)?,
+        .KeysUnsorted => h.keys(v, false)?,
+        .Has => yes(h.has(v, a)?),
+        .Contains => yes(h.contains(v, a, 0)?),
+        .StartsWith => { h.both_text(v, a, "startswith")?; yes(std.bytes.starts_with(h.text(v), h.text(a))) },
+        .EndsWith => { h.both_text(v, a, "endswith")?; yes(ends_with(h.text(v), h.text(a))) },
+        .LtrimStr => {
+            h.both_text(v, a, "startswith")?
+            let n = h.text(a).len.to_u32()
+            if v is .Str { at, len } { if std.bytes.starts_with(h.text(v), h.text(a)) { .Str { at: at + n, len: len - n } } else { v } } else { v }
+        },
+        .RtrimStr => {
+            h.both_text(v, a, "endswith")?
+            let n = h.text(a).len.to_u32()
+            if v is .Str { at, len } { if ends_with(h.text(v), h.text(a)) { .Str { at, len: len - n } } else { v } } else { v }
+        },
+        .Split => { if !(v is .Str { .. }) || !(a is .Str { .. }) { fail h.raise("split input and separator must be strings") }; h.split(v, a) },
+        .Join => h.join(v, a)?,
+        .Downcase => h.recase(v, false)?,
+        .Upcase => h.recase(v, true)?,
+        .ToString => h.to_text(v),
+        .ToNumber => {
+            if is_num(v) { return v }
+            if v is .Str { .. } {
+                let text = h.text(v).to_vec()
+                if h.number(text) is .Some(x) { return x }
+                if text.len() > 0 { if word(text) is .Some(x) { if x is .Num { .. } { return x } } }
+            }
+            fail h.kind_error(v, "cannot be parsed as a number")
+        },
+        .ToBoolean => {
+            if v is .Bool { .. } { return v }
+            if v is .Str { .. } { if word(h.text(v)) is .Some(x) { if x is .Bool { .. } { return x } } }
+            fail h.kind_error(v, "cannot be parsed as a boolean")
+        },
+        .ToJson => h.to_json(v),
+        .FromJson => h.from_json(v)?,
+        .Sort | .Unique => { let _ = h.need_array(v)?; h.by_keys(if f == Nat.Sort { .SortBy } else { .UniqueBy }, v, v)? },
+        .SortBy | .GroupBy | .UniqueBy | .MaxBy | .MinBy => h.by_keys(f, v, a)?,
+        .Min | .Max => { if !(v is .Arr { .. }) { fail h.pair_error(v, v, "cannot be iterated over") }; h.by_keys(if f == Nat.Min { .MinBy } else { .MaxBy }, v, v)? },
+        _ => h.native_more(f, v, a, b)?,
+    }
+}
+
+fn ends_with(s: [u8], end: [u8]) -> bool { s.len >= end.len && std.bytes.eq(s[s.len - end.len..], end) }
+
+fn Heap.native_more(mut h: Heap, f: Nat, v: Val, a: Val, b: Val) -> Val fails { Raised } {
+    match f {
+        .Reverse => match v {
+            .Null => h.array([]),
+            .Arr { .. } => { let out: Vec<Val> = []; let all = h.items(v); for back in 1..=all.len() { out.push(all[all.len() - back]) }; h.array(out) },
+            .Str { len: 0, .. } => h.array([]),
+            _ => {
+                if v is .Obj { .. } && h.len(v) == 0 { return h.array([]) }
+                let n = h.length(v)?
+                let last: Val = .Num { x: h.num(n) - 1.0 }
+                let key: Val = if v is .Obj { .. } { .Num { x: 0.0 } } else { last }
+                fail h.no_index(v, key)
+            },
+        },
+        .Flatten => { let out: Vec<Val> = []; h.flatten(v, 1e9, mut out)?; h.array(out) },
+        .FlattenTo => {
+            if !is_num(a) { fail h.raise("flatten depth must not be negative") }
+            if h.num(a) < 0.0 { fail h.raise("flatten depth must not be negative") }
+            let out: Vec<Val> = []
+            h.flatten(v, h.num(a), mut out)?
+            h.array(out)
+        },
+        .AddUp => h.add_up(v)?,
+        .ToEntries => h.entries(v)?,
+        .SetPath => { if !(a is .Arr { .. }) { fail h.raise("Path must be specified as an array") }; h.check_path(a)?; h.set_path(v, a, 0, b)? },
+        .DelPaths => h.del_paths(v, a)?,
+        .Error => fail Raised { v },
+        .Explode => {
+            if !(v is .Str { .. }) { fail h.raise("explode input must be a string") }
+            let text = h.text(v)
+            let out: Vec<Val> = []
+            let i: u64 = 0
+            while i < text.len { let (c, n) = scalar_at(text, i); out.push(.Num { x: c.to_f64() }); i += n }
+            h.array(out)
+        },
+        .Implode => h.implode(v)?,
+        .Trim | .Ltrim | .Rtrim => h.trimmed(v, f)?,
+        .Indices => h.places(v, a)?,
+        .Bsearch => {
+            if !(v is .Arr { .. }) { fail h.kind_error(v, "cannot be searched from") }
+            let list = h.items(v)
+            let (found, i) = h.find_sorted(list, a)
+            .Num { x: if found { i.to_f64() } else { -1.0 - i.to_f64() } }
+        },
+        .Transpose => h.transpose(v)?,
+        .Groups => h.groups(v),
+        .Infinite => .Num { x: std.f64.INFINITY },
+        .Nan => .Num { x: std.f64.NAN },
+        .IsInfinite => { yes(is_num(v) && h.num(v).is_infinite()) },
+        .IsNan => { yes(is_num(v) && h.num(v).is_nan()) },
+        .IsNormal => { if !is_num(v) { return yes(false) }; let x = h.num(v).abs(); yes(x >= std.f64.MIN_POSITIVE && x <= std.f64.MAX) },
+        .Strftime => h.strftime(v, a)?,
+        .Strptime => h.strptime(v, a)?,
+        .Mktime => h.mktime(v)?,
+        .Gmtime => h.gmtime(v)?,
+        .Frexp => { let (m, e) = split_float(h.need_num(v)?); h.array([.Num { x: m }, .Num { x: e }]) },
+        .Math1 { f: g } => .Num { x: fun1(g, h.need_num(v)?) },
+        .Math2 { f: g } => { let x = h.need_num(a)?; .Num { x: fun2(g, x, h.need_num(b)?) } },
+        _ => v,
+    }
+}
+
+pub fn Heap.need_num(mut h: Heap, v: Val) -> f64 fails { Raised } {
+    if is_num(v) { h.num(v) } else { fail h.kind_error(v, "number required") }
+}
+
+/// Fraction in 0.5..1 and exponent, as `frexp`.
+fn split_float(x: f64) -> (f64, f64) {
+    if x == 0.0 || x.is_nan() || x.is_infinite() { return (x, 0.0) }
+    let (y, shift) = if x.abs() < std.f64.MIN_POSITIVE { (x * 18014398509481984.0, -54.0f64) } else { (x, 0.0f64) }
+    let bits = y.to_bits()
+    let e = ((bits >> 52) & 2047).to_f64() - 1022.0
+    (std.f64.from_bits((bits & 0x800F_FFFF_FFFF_FFFF) | 0x3FE0_0000_0000_0000), e + shift)
+}
+
+fn fun1(f: Fun1, x: f64) -> f64 {
+    match f {
+        .Floor => x.floor(), .Sqrt => x.sqrt(), .Ceil => x.ceil(), .Trunc => x.trunc(), .Fabs => x.abs(),
+        .Round => { let r = x.trunc(); if (x - r).abs() >= 0.5 { r + std.f64.copysign(1.0, x) } else { r } },
+        .Ln => x.ln(), .Log2 => x.log2(), .Log10 => x.log10(), .Log1p => x.log1p(), .Exp => x.exp(), .Exp2 => x.exp2(),
+        .Exp10 => std.f64.pow(10.0, x), .Expm1 => x.expm1(), .Sin => x.sin(), .Cos => x.cos(), .Tan => x.tan(), .Asin => x.asin(),
+        .Acos => x.acos(), .Atan => x.atan(), .Sinh => x.sinh(), .Cosh => x.cosh(), .Tanh => x.tanh(),
+        .Asinh => (x.abs() + (x * x + 1.0).sqrt()).ln().copysign(x), .Acosh => (x + (x * x - 1.0).sqrt()).ln(),
+        .Atanh => 0.5 * ((1.0 + x) / (1.0 - x)).ln(), .Cbrt => x.cbrt(), .Rint => x.round_ties_even(),
+        .Significand => { let (m, _) = split_float(x); m * 2.0 },
+        .Logb => { if x == 0.0 { return std.f64.NEG_INFINITY }; split_float(x).1 - 1.0 },
+    }
+}
+
+fn fun2(f: Fun2, x: f64, y: f64) -> f64 {
+    match f {
+        .Pow => x.pow(y), .Atan2 => x.atan2(y), .Hypot => x.hypot(y), .Copysign => x.copysign(y),
+        .Fmin => if x.is_nan() || y < x { y } else { x },
+        .Fmax => if x.is_nan() || y > x { y } else { x },
+        .Fmod => x % y,
+        .Ldexp => x * std.f64.pow(2.0, y.trunc()),
+    }
+}

@@ -1,0 +1,122 @@
+namespace bjq
+
+// `test`, `match` and what builds on them. The engine is `regex.PcreMatcher`, which knows lookaround and back
+// references as jq's own engine does and gives up after a fixed amount of work.
+
+/// Compiled patterns of the running filter.
+pub struct Patterns { known: Vec<Pattern> = [] }
+
+struct Pattern { source: str, flags: str, matcher: regex.PcreMatcher }
+
+/// More patterns than this come from data, so old ones are dropped.
+const KEEP: u64 = 64
+
+fn Patterns.get(mut p: Patterns, source: str, flags: str, mut h: Heap) -> u64 fails { Raised } {
+    for i in 0..p.known.len() { if p.known[i].source == source && p.known[i].flags == flags { return i } }
+    let opts = regex.PcreOptions {}
+    let extended = false
+    for c in flags.chars() {
+        match c {
+            'g' | 'n' | 's' => (),
+            'i' => opts.case_insensitive = true,
+            'x' => extended = true,
+            'p' => opts.dot_all = true,
+            _ => { let t = "$flags is not a valid modifier string"; fail h.raise(t) },
+        }
+    }
+    let text = if extended { "(?x)$source" } else { source.clone() }
+    let matcher = try { regex.compile_pcre_with(text, opts)? } catch { regex.Refused { why, .. } => { let t = "$source is not a valid regex: $why"; fail h.raise(t) } }
+    if p.known.len() >= KEEP { p.known.clear() }
+    p.known.push(Pattern { source: source.clone(), flags: flags.clone(), matcher: move matcher })
+    p.known.len() - 1
+}
+
+fn Heap.as_text(h: Heap, v: Val) -> str { std.text.from_utf8_lossy(h.text(v)) }
+
+/// `_match(re; flags; only_test)`: whether it matches, or the list of matches. With `false` for the flags, `re`
+/// may also be a list of the pattern and its flags.
+pub fn Heap.find_matches(mut h: Heap, mut p: Patterns, v: Val, re: Val, mode: Val, only_test: bool) -> Val fails { Raised } {
+    let (source, flags) = (re, mode)
+    if mode is .Bool { .. } { flags = .Null }
+    if re is .Arr { .. } && mode is .Bool { .. } {
+        if h.len(re) == 0 { fail h.raise("array not a string or array") }
+        source = h.at(re, 0)
+        flags = h.at(re, 1)
+    } else if !(re is .Str { .. }) && mode is .Bool { .. } { let t = "${kind_name(re)} not a string or array"; fail h.raise(t) }
+    if !(v is .Str { .. }) { fail h.kind_error(v, "cannot be matched, as it is not a string") }
+    if !(source is .Str { .. }) { fail h.kind_error(source, "is not a string") }
+    if !(flags is .Str { .. } | .Null) { fail h.kind_error(flags, "is not a string") }
+    let marks = h.as_text(flags)
+    let (all, no_empty) = (marks.contains("g"), marks.contains("n"))
+    let at = p.get(h.as_text(source), marks, mut h)?
+    let hay = h.text(v).to_vec()
+    let out: Vec<Val> = []
+    let names: Vec<Val> = []
+    // Byte offsets become character offsets on the way.
+    let place = Place {}
+    let from: u64 = 0
+    let scratch = p.known[at].matcher.scratch()
+    loop {
+        let found = try { p.known[at].matcher.try_captures_at_scratch(hay, from, mut scratch)? } catch {
+            regex.MatchLimitExceeded {} => fail h.raise("the regex needs too many steps for this text"),
+        }
+        let .Some(groups) = found else { break }
+        let whole = groups[0] ?? break
+        if !(no_empty && whole.hi == whole.lo) {
+            if only_test { return .Bool { b: true } }
+            if names.is_empty() { for name in p.known[at].matcher.capture_names() { names.push(if name == "" { .Null } else { h.str(name) }) }; names.push(.Null) }
+            out.push(h.match_object(v, hay, groups, names, mut place))
+        }
+        if !all { break }
+        from = if whole.hi > whole.lo { whole.hi } else if whole.hi < hay.len() { whole.hi + scalar_at(hay, whole.hi).1 } else { break }
+    }
+    if only_test { .Bool { b: false } } else { h.array(out) }
+}
+
+/// A byte offset and the characters before it.
+@derive(Copy)
+struct Place { byte: u64 = 0, char: u64 = 0 }
+
+fn Place.move_to(mut p: Place, hay: [u8], byte: u64) -> f64 {
+    if byte < p.byte { return chars(hay[0..byte]).to_f64() }
+    p.char += chars(hay[p.byte..byte])
+    p.byte = byte
+    p.char.to_f64()
+}
+
+fn Heap.match_object(mut h: Heap, v: Val, hay: [u8], groups: Vec<Option<regex.Span>>, names: Vec<Val>, mut place: Place) -> Val {
+    let .Str { at, .. } = v else { return .Null }
+    let words: Vec<Val> = []
+    for w in ["offset", "length", "string", "captures", "name"] { words.push(h.str(w)) }
+    let whole = groups[0] ?? regex.Span { lo: 0, hi: 0 }
+    let offset = place.move_to(hay, whole.lo)
+    let captures: Vec<Val> = []
+    for i in 1..groups.len() {
+        let name = names.get_cloned(i - 1) ?? .Null
+        let fields: Vec<Val> = match groups[i] {
+            .Some(s) => {
+                let len = chars(hay[s.lo..s.hi]).to_f64()
+                let off = if s.lo >= whole.lo { offset + chars(hay[whole.lo..s.lo]).to_f64() } else { chars(hay[0..s.lo]).to_f64() }
+                let text: Val = .Str { at: at + s.lo.to_u32(), len: (s.hi - s.lo).to_u32() }
+                if len == 0.0 { [words[0], .Num { x: off }, words[2], text, words[1], .Num { x: 0.0 }, words[4], name] }
+                else { [words[0], .Num { x: off }, words[1], .Num { x: len }, words[2], text, words[4], name] }
+            },
+            .None => [words[0], .Num { x: -1.0 }, words[2], .Null, words[1], .Num { x: 0.0 }, words[4], name],
+        }
+        captures.push(h.object_of(fields))
+    }
+    let list = h.array(captures)
+    let text: Val = .Str { at: at + whole.lo.to_u32(), len: (whole.hi - whole.lo).to_u32() }
+    h.object_of([words[0], .Num { x: offset }, words[1], .Num { x: chars(hay[whole.lo..whole.hi]).to_f64() }, words[2], text, words[3], list])
+}
+
+/// The named groups of a match as an object.
+fn Heap.groups(mut h: Heap, m: Val) -> Val {
+    let list = h.field(m, "captures") ?? .Null
+    let out = h.object()
+    for c in h.items(list) {
+        let name = h.field(c, "name") ?? .Null
+        if name is .Str { .. } { let v = h.field(c, "string") ?? .Null; out = h.set(out, name, v) }
+    }
+    out
+}

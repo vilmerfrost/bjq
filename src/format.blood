@@ -1,0 +1,105 @@
+namespace bjq
+
+// `@csv` and the other formats.
+
+pub fn Heap.format(mut h: Heap, f: Fmt, v: Val) -> Val fails { Raised } {
+    let out: Vec<u8> = []
+    match f {
+        .Text => return h.to_text(v),
+        .Json => return h.to_json(v),
+        .Csv | .Tsv => {
+            let name = if f == Fmt.Csv { "csv" } else { "tsv" }
+            if !(v is .Arr { .. }) { let t = "cannot be $name-formatted, only array"; fail h.kind_error(v, t) }
+            let first = true
+            for x in h.items(v) {
+                if !first { out.push(if f == Fmt.Csv { ',' } else { '\t' }) }
+                first = false
+                match x {
+                    .Null => (),
+                    .Bool { .. } => h.write_json(x, COMPACT, mut out),
+                    .Num { .. } | .Lit { .. } => if !h.num(x).is_nan() { h.write_json(x, COMPACT, mut out) },
+                    .Str { .. } => if f == Fmt.Csv { push_csv(mut out, h.text(x)) } else { push_tsv(mut out, h.text(x)) },
+                    _ => fail h.kind_error(x, "is not valid in a csv row"),
+                }
+            }
+        },
+        .Sh => {
+            let items: Vec<Val> = [v]
+            if v is .Arr { .. } { items = h.items(v) }
+            for i in 0..items.len() {
+                if i > 0 { out.push(' ') }
+                match items[i] {
+                    .Arr { .. } | .Obj { .. } => fail h.kind_error(items[i], "can not be escaped for shell"),
+                    .Str { .. } => {
+                        out.push('\'')
+                        for c in h.text(items[i]) { if c == '\'' { out.push_bytes("'\\''") } else { out.push(c) } }
+                        out.push('\'')
+                    },
+                    _ => h.write_json(items[i], COMPACT, mut out),
+                }
+            }
+        },
+        _ => {
+            let s = h.to_text(v)
+            let t = h.text(s).to_vec()
+            h.encode(f, s, t, mut out)?
+        },
+    }
+    h.str(out)
+}
+
+fn Heap.encode(mut h: Heap, f: Fmt, s: Val, t: [u8], mut out: Vec<u8>) fails { Raised } {
+    match f {
+        .Html => for c in t {
+            match c {
+                '<' => out.push_bytes("&lt;"), '>' => out.push_bytes("&gt;"), '&' => out.push_bytes("&amp;"),
+                '\'' => out.push_bytes("&apos;"), '"' => out.push_bytes("&quot;"), _ => out.push(c),
+            }
+        },
+        .Uri => for c in t {
+            if is_word(c) || c == '-' || c == '.' || c == '~' { out.push(c) } else {
+                out.push('%')
+                out.push(std.enc.hex_digit_upper((c >> 4).to_u64()))
+                out.push(std.enc.hex_digit_upper((c & 15).to_u64()))
+            }
+        },
+        .Urid => {
+            let i: u64 = 0
+            while i < t.len {
+                if t[i] != '%' { out.push(t[i]); i += 1; continue }
+                let (hi, lo): (Option<u8>, Option<u8>) = if i + 2 < t.len { (std.enc.hex_nibble(t[i + 1]), std.enc.hex_nibble(t[i + 2])) } else { (.None, .None) }
+                match (hi, lo) { (.Some(a), .Some(b)) => { out.push(a * 16 + b); i += 3 }, _ => fail h.kind_error(s, "is not a valid uri encoding") }
+            }
+            h.repair(mut out)
+        },
+        .Base64 => out.push_bytes(std.enc.base64_str(t, .Standard)),
+        .Base64d => {
+            let data: Vec<u8> = []
+            for c in t { if c != '=' { data.push(c) } }
+            if data.len() % 4 == 1 { fail h.kind_error(s, "is not valid base64 data") }
+            while data.len() % 4 != 0 { data.push('=') }
+            out = std.enc.base64_decode_vec_with(data, .Standard, .Lenient) ?? fail h.kind_error(s, "is not valid base64 data")
+            h.repair(mut out)
+        },
+        _ => (),
+    }
+}
+
+/// Text has to be UTF-8.
+fn Heap.repair(h: Heap, mut out: Vec<u8>) {
+    if std.bytes.is_valid_utf8(out) { return }
+    let _ = h.full
+    out = std.bytes.of_str(std.text.from_utf8_lossy(out))
+}
+
+fn push_csv(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    for c in s { if c == '"' { out.push('"') }; out.push(c) }
+    out.push('"')
+}
+
+fn push_tsv(mut out: Vec<u8>, s: [u8]) {
+    for c in s {
+        match c { '\t' => out.push_bytes("\\t"), '\n' => out.push_bytes("\\n"), '\r' => out.push_bytes("\\r"), '\\' => out.push_bytes("\\\\"), _ => out.push(c) }
+    }
+}

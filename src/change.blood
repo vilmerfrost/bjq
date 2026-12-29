@@ -1,0 +1,145 @@
+namespace bjq
+
+// What differs between two values, as steps that an editor can take one after the other on the text of a file.
+// So an edit touches only the lines that it has to, and comments stay.
+
+/// One step into a value.
+pub enum Step { Key { name: str }, At { i: u64 } }
+
+@derive(Copy)
+pub enum What {
+    /// The value at the path is new, or its key is.
+    /// `over` tells that a map or a list takes the place of something else, or the other way round.
+    Set { v: Val, over: bool },
+    Del,
+    /// The array at the path gets one more element in front of number `at`.
+    Insert { at: u64, v: Val },
+}
+
+/// A container on the way to a change: its number in the comparison and the value that it has in the end.
+@derive(Copy)
+pub struct Around { id: u32, v: Val }
+
+/// `path` holds at the time of the change, when the changes before it are made. `around` has the container for
+/// each beginning of the path, the whole value first.
+pub struct Change { what: What, path: Vec<Step>, around: Vec<Around> }
+
+struct Diff { out: Vec<Change> = [], path: Vec<Step> = [], around: Vec<Around> = [], count: u32 = 0 }
+
+fn Change.is_done(c: Change, done: Vec<u32>) -> bool {
+    for a in c.around { if done.contains(a.id) { return true } }
+    false
+}
+
+fn copy_path(path: Vec<Step>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for s in path { out.push(match s { .Key { name } => .Key { name: name.clone() }, .At { i } => .At { i } }) }
+    out
+}
+
+/// The path in the way that a filter would write it.
+fn path_text(path: Vec<Step>) -> str {
+    let out = ""
+    for s in path {
+        match s {
+            .Key { name } => { out.push("."); push_name(mut out, name) },
+            .At { i } => out.push(if out.is_empty() { ".[$i]" } else { "[$i]" }),
+        }
+    }
+    if out.is_empty() { "." } else { out }
+}
+
+fn Diff.add(mut d: Diff, what: What) { d.out.push(Change { what, path: copy_path(d.path), around: d.around.clone() }) }
+fn Diff.enter(mut d: Diff, v: Val) { d.count += 1; d.around.push(Around { id: d.count, v }) }
+fn Diff.leave(mut d: Diff) { d.around.truncate(d.around.len() - 1) }
+fn Diff.go(mut d: Diff, s: Step) { d.path.push(match s { .Key { name } => .Key { name: name.clone() }, .At { i } => .At { i } }) }
+fn Diff.back(mut d: Diff) { d.path.truncate(d.path.len() - 1) }
+
+/// The changes that lead from `old` to `new`.
+fn Heap.changes(mut h: Heap, old: Val, new: Val) -> Vec<Change> {
+    let d = Diff {}
+    h.compare(old, new, mut d)
+    let Diff { out, .. } = move d
+    out
+}
+
+/// Whether some key stays. If not, one new value is better than a deletion of every key. An empty map can grow.
+fn Heap.share_key(mut h: Heap, old: Val, new: Val) -> bool {
+    if h.len(old) == 0 { return h.len(new) > 0 }
+    for i in 0..h.len(old) { let (k, _) = h.entry(old, i); if h.get(new, k).is_some() { return true } }
+    false
+}
+
+fn Heap.compare(mut h: Heap, old: Val, new: Val, mut d: Diff) {
+    if h.equal(old, new) { return }
+    if old is .Obj { .. } && new is .Obj { .. } && h.share_key(old, new) {
+        d.enter(new)
+        for i in 0..h.len(old) {
+            let (k, _) = h.entry(old, i)
+            if h.get(new, k).is_some() { continue }
+            d.go(.Key { name: h.as_text(k) })
+            d.add(.Del)
+            d.back()
+        }
+        for i in 0..h.len(new) {
+            let (k, v) = h.entry(new, i)
+            d.go(.Key { name: h.as_text(k) })
+            if h.get(old, k) is .Some(before) { h.compare(before, v, mut d) } else { d.add(.Set { v, over: false }) }
+            d.back()
+        }
+        d.leave()
+        return
+    }
+    if old is .Arr { .. } && new is .Arr { .. } && h.len(new) > 0 && h.len(old) > 0 { h.compare_arrays(old, new, mut d); return }
+    d.add(.Set { v: new, over: old is .Obj { .. } | .Arr { .. } || new is .Obj { .. } })
+}
+
+/// Pairs of elements that stay, as many as there can be, in the order of both arrays. Long arrays keep only what
+/// their two ends have in common.
+fn Heap.kept_pairs(mut h: Heap, a: Vec<Val>, b: Vec<Val>) -> Vec<(u64, u64)> {
+    let least = std.num.min(a.len(), b.len())
+    let front: u64 = 0
+    while front < least && h.equal(a[front], b[front]) { front += 1 }
+    let back: u64 = 0
+    while back < least - front && h.equal(a[a.len() - 1 - back], b[b.len() - 1 - back]) { back += 1 }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..front { out.push((i, i)) }
+    let (n, m) = (a.len() - front - back, b.len() - front - back)
+    if n > 0 && m > 0 && n * m <= 250_000 {
+        // `best[i][j]`: how many elements can stay from `i` and `j` on.
+        let wide = m + 1
+        let best: Vec<u32> = Vec.filled((n + 1) * wide, 0)
+        for up in 1..=n {
+            let i = n - up
+            for left in 1..=m {
+                let j = m - left
+                best[i * wide + j] = if h.equal(a[front + i], b[front + j]) { best[(i + 1) * wide + j + 1] + 1 } else { std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1]) }
+            }
+        }
+        let (i, j) = (0u64, 0u64)
+        while i < n && j < m {
+            if h.equal(a[front + i], b[front + j]) { out.push((front + i, front + j)); i += 1; j += 1 }
+            else if best[(i + 1) * wide + j] >= best[i * wide + j + 1] { i += 1 } else { j += 1 }
+        }
+    }
+    for k in 0..back { out.push((a.len() - back + k, b.len() - back + k)) }
+    out
+}
+
+fn Heap.compare_arrays(mut h: Heap, old: Val, new: Val, mut d: Diff) {
+    let (a, b) = (h.items(old), h.items(new))
+    let stay = h.kept_pairs(a, b)
+    d.enter(new)
+    // From the last gap to the first, so that the numbers of the elements before stay right.
+    for back in 0..=stay.len() {
+        let g = stay.len() - back
+        let (i, j) = if g == 0 { (0u64, 0u64) } else { (stay[g - 1].0 + 1, stay[g - 1].1 + 1) }
+        let (i_end, j_end) = if g == stay.len() { (a.len(), b.len()) } else { stay[g] }
+        let (gone, come) = (i_end - i, j_end - j)
+        let both = std.num.min(gone, come)
+        for k in both..gone { d.go(.At { i: i + gone - 1 - (k - both) }); d.add(.Del); d.back() }
+        for k in 0..both { d.go(.At { i: i + k }); h.compare(a[i + k], b[j + k], mut d); d.back() }
+        for k in both..come { d.add(.Insert { at: i + k, v: b[j + k] }) }
+    }
+    d.leave()
+}

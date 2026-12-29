@@ -1,0 +1,239 @@
+namespace bjq
+
+// Changes to the text of a TOML file. `toml.edit_with` keeps comments and layout. It knows no way to add an
+// element to an array, so that is done here.
+
+pub struct NoEdit { why: str }
+
+fn toml_path(path: Vec<Step>) -> str {
+    let out = std.bytes.Bytes.new()
+    for s in path {
+        match s {
+            .Key { name } => { if out.len() > 0 { out.push_byte('.') }; toml.write_toml_key_seg(mut out, name) },
+            .At { i } => out.push_str("[$i]"),
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A value on one line.
+fn Heap.toml_value(mut h: Heap, v: Val, path: Vec<Step>) -> str fails { NoEdit } {
+    match v {
+        .Null => fail NoEdit { why: "TOML has no null, which ${path_text(path)} would be" },
+        .Bool { b } => if b { "true" } else { "false" },
+        .Str { .. } => toml.format_toml_string(h.as_text(v)),
+        .Num { .. } | .Lit { .. } => h.toml_number(v),
+        .Arr { .. } => {
+            let out = "["
+            for i in 0..h.len(v) { if i > 0 { out.push(", ") }; let x = h.at(v, i); out.push(h.toml_value(x, path)?) }
+            out.push("]")
+            out
+        },
+        .Obj { .. } => {
+            if h.len(v) == 0 { return "{}" }
+            let out = "{ "
+            for i in 0..h.len(v) {
+                let (k, x) = h.entry(v, i)
+                if i > 0 { out.push(", ") }
+                let key = std.bytes.Bytes.new()
+                toml.write_toml_key_seg(mut key, h.as_text(k))
+                out.push(key.into_str_lossy())
+                out.push(" = ")
+                out.push(h.toml_value(x, path)?)
+            }
+            out.push(" }")
+            out
+        },
+    }
+}
+
+fn Heap.toml_number(h: Heap, v: Val) -> str {
+    let x = h.num(v)
+    if x.is_nan() { return "nan" }
+    if x.is_infinite() { return if x > 0.0 { "inf" } else { "-inf" } }
+    let text = h.show(v)
+    let bytes = std.bytes.of_str(text)
+    // `1e+17` is a float in TOML and needs no point; a point needs a digit on both sides, which it has.
+    let _ = bytes
+    text
+}
+
+fn edit_error(e: toml.EditError) -> NoEdit {
+    NoEdit { why: match e { .Parse { error } => error.msg.clone(), .NotFound { path } => "$path is not in the text as such", .Conflict { path, msg } => "$path: $msg" } }
+}
+
+fn in_list(path: Vec<Step>) -> bool {
+    for s in path { if s is .At { .. } { return true } }
+    false
+}
+
+/// A new table becomes a section with its keys, everything else one value.
+fn Heap.toml_sets(mut h: Heap, mut path: Vec<Step>, v: Val, mut out: Vec<toml.EditOp>) fails { NoEdit } {
+    if v is .Obj { .. } && h.len(v) > 0 && !in_list(path) {
+        for i in 0..h.len(v) {
+            let (k, x) = h.entry(v, i)
+            path.push(.Key { name: h.as_text(k) })
+            h.toml_sets(mut path, x, mut out)?
+            path.truncate(path.len() - 1)
+        }
+        return
+    }
+    out.push(.Set { path: toml_path(path), raw_value: h.toml_value(v, path)?, as_string: false })
+}
+
+/// The array that is written at `path`, unless it is made of `[[tables]]` or stands inside another value.
+fn find_array(doc: toml.CstDoc, path: Vec<Step>) -> Option<(u64, u64)> {
+    for s in 0..doc.sections.len() {
+        for i in 0..doc.sections[s].items.len() {
+            if doc.sections[s].items[i] is .Entry { entry } {
+                if leads_to(doc.sections[s].addr, entry.keys, path) { return .Some((s, i)) }
+            }
+        }
+    }
+    .None
+}
+
+fn leads_to(addr: Vec<toml.AddrPart>, keys: Vec<toml.KeySegment>, path: Vec<Step>) -> bool {
+    let at: u64 = 0
+    for part in addr {
+        if at >= path.len() { return false }
+        if !(path[at] is .Key { name } && name == part.key) { return false }
+        at += 1
+        if part.aot_index is .Some(n) {
+            if at >= path.len() { return false }
+            if !(path[at] is .At { i } && i == n) { return false }
+            at += 1
+        }
+    }
+    for k in keys {
+        if at >= path.len() { return false }
+        if !(path[at] is .Key { name } && name == k.name) { return false }
+        at += 1
+    }
+    at == path.len()
+}
+
+fn splice(text: str, from: u64, to: u64, new: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + new.len())
+    out.push_bytes(b[0..from])
+    out.push_bytes(new)
+    out.push_bytes(b[to..])
+    std.text.from_utf8_lossy(out)
+}
+
+/// The white space in front of `at` on its line, or none when something else is there.
+fn indent_before(text: [u8], at: u64) -> Option<str> {
+    let from = at
+    while from > 0 && text[from - 1] != '\n' { from -= 1 }
+    for c in text[from..at] { if c != ' ' && c != '\t' { return .None } }
+    .Some(std.text.from_utf8_lossy(text[from..at]))
+}
+
+/// Adds an element to an array in the text. None when the array is not one plain list.
+fn insert_element(text: str, path: Vec<Step>, at: u64, raw: str) -> Option<str> {
+    let doc = try { toml.parse_cst_bytes_with(std.bytes.of_str(text), toml.Spec.V1_1)? } catch { toml.Error { .. } => return .None }
+    let .Some((s, i)) = find_array(doc, path) else { return .None }
+    let .Entry { entry } = doc.sections[s].items[i] else { return .None }
+    let .Array { arr } = entry.value else { return .None }
+    let bytes = std.bytes.of_str(text)
+    let nl = if doc.crlf { "\r\n" } else { "\n" }
+    let n = arr.items.len()
+    if n == 0 || at > n { return .None }
+    if at < n {
+        let place = arr.items[at].value_span.start
+        let gap = if indent_before(bytes, place) is .Some(indent) { "$nl$indent" } else { " " }
+        return .Some(splice(text, place, place, "$raw,$gap"))
+    }
+    let last = arr.items[n - 1]
+    let end = last.value_span.end
+    let .Some(indent) = indent_before(bytes, last.value_span.start) else { return .Some(splice(text, end, end, ", $raw")) }
+    // Behind the comma and the comment of the last element, on a line of its own, with a comma if that had one.
+    let after = end
+    if last.comma_span is .Some(c) { after = c.end }
+    if last.inline_comment is .Some(c) { if c.end > after { after = c.end } }
+    if last.comma_span.is_some() { return .Some(splice(text, after, after, "$nl$indent$raw,")) }
+    let with_new = splice(text, after, after, "$nl$indent$raw")
+    .Some(splice(with_new, end, end, ","))
+}
+
+fn Heap.section_text(mut h: Heap, path: Vec<Step>, v: Val, nl: str) -> str fails { NoEdit } {
+    let keys: Vec<str> = []
+    for s in path { match s { .Key { name } => keys.push(name.clone()), .At { .. } => () } }
+    let head = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut head, keys)
+    let out = "$nl[[${head.into_str_lossy()}]]$nl"
+    for i in 0..h.len(v) {
+        let (k, x) = h.entry(v, i)
+        let key = std.bytes.Bytes.new()
+        toml.write_toml_key_seg(mut key, h.as_text(k))
+        out.push("${key.into_str_lossy()} = ${h.toml_value(x, path)?}$nl")
+    }
+    out
+}
+
+fn is_table_list(text: str, path: Vec<Step>) -> bool {
+    let doc = try { toml.parse_cst_bytes_with(std.bytes.of_str(text), toml.Spec.V1_1)? } catch { toml.Error { .. } => return false }
+    for s in doc.sections {
+        if !(s.kind is .ArrayTable) || s.addr.is_empty() { continue }
+        let one = copy_path(path)
+        if s.addr[s.addr.len() - 1].aot_index is .Some(i) { one.push(.At { i }) }
+        if leads_to(s.addr, [], one) { return true }
+    }
+    false
+}
+
+fn run_edits(text: str, mut ops: Vec<toml.EditOp>) -> str fails { NoEdit } {
+    if ops.is_empty() { return text.clone() }
+    let out = try { toml.edit(text, ops)? } catch { e => fail edit_error(e) }
+    ops.clear()
+    out
+}
+
+/// The text after `changes`.
+pub fn Heap.edit_toml(mut h: Heap, text: str, changes: Vec<Change>) -> str fails { NoEdit } {
+    let out = text.clone()
+    let waiting: Vec<toml.EditOp> = []
+    // Arrays that were written anew as a whole. Later changes inside of them are done with that.
+    let done: Vec<u32> = []
+    for c in changes {
+        if c.is_done(done) { continue }
+        let path = copy_path(c.path)
+        match c.what {
+            .Set { v, over: was_over } => {
+                let over = was_over
+                // No key stays, so nothing of the text does.
+                if path.is_empty() { out = ""; over = false }
+                if !over { h.toml_sets(mut path, v, mut waiting)?; continue }
+                // A value takes the place of a value. A section has to go first, or its old keys would stay.
+                out = run_edits(out, mut waiting)?
+                let sets: Vec<toml.EditOp> = []
+                h.toml_sets(mut path, v, mut sets)?
+                let fits = in_list(path) || !(v is .Obj { .. } && h.len(v) > 0)
+                let why = ""
+                if fits { try { out = toml.edit(out, sets)?; continue } catch { e => why = edit_error(e).why } }
+                // An element of a list cannot go and come back: the others would move up.
+                if path[path.len() - 1] is .At { .. } { fail NoEdit { why } }
+                out = run_edits(out, mut [toml.EditOp.Del { path: toml_path(path), if_exists: false }])?
+                out = run_edits(out, mut sets)?
+            },
+            .Del => waiting.push(.Del { path: toml_path(path), if_exists: false }),
+            .Insert { at, v } => {
+                out = run_edits(out, mut waiting)?
+                let nl = if out.contains("\r\n") { "\r\n" } else { "\n" }
+                let all = c.around[path.len()]
+                if v is .Obj { .. } && is_table_list(out, path) {
+                    // A new section stands at the end, so only a new last table can be one.
+                    if at + 1 != h.len(all.v).to_u64() { fail NoEdit { why: "a table can only be added behind the others of ${path_text(path)}" } }
+                    if !out.ends_with("\n") { out.push(nl) }
+                    out.push(h.section_text(path, v, nl)?)
+                } else if insert_element(out, path, at, h.toml_value(v, path)?) is .Some(new) { out = new } else {
+                    // The array is written in an unusual way, so all of it is written anew.
+                    waiting.push(.Set { path: toml_path(path), raw_value: h.toml_value(all.v, path)?, as_string: false })
+                    done.push(all.id)
+                }
+            },
+        }
+    }
+    run_edits(out, mut waiting)?
+}

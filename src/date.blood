@@ -1,0 +1,275 @@
+namespace bjq
+
+// Dates in UTC. A broken-down time is the array of jq: year, month from 0, day, hour, minute, second, weekday,
+// day of the year from 0.
+
+@derive(Copy)
+struct Time { year: i64 = 1900, month: i64 = 0, day: i64 = 0, hour: i64 = 0, minute: i64 = 0, second: f64 = 0.0, weekday: i64 = 0, yearday: i64 = 0 }
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+fn div_floor(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q } }
+
+/// Days since 1970-01-01. The month may lie outside of its year.
+fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = year + div_floor(month, 12)
+    let m = month - div_floor(month, 12) * 12 + 1
+    if m <= 2 { y -= 1 }
+    let era = div_floor(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468 + day - 1
+}
+
+fn time_of(seconds: f64) -> Time {
+    let whole = seconds.floor()
+    let days = div_floor(whole.to_i64(), 86_400)
+    let rest = whole.to_i64() - days * 86_400
+    let z = days + 719_468
+    let era = div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    let year = yoe + era * 400 + (if month <= 1 { 1 } else { 0 })
+    let t = Time { year, month, day: doy - (153 * mp + 2) / 5 + 1, hour: rest / 3600, minute: rest / 60 % 60, second: (rest % 60).to_f64() + (seconds - whole) }
+    t.settle()
+    t
+}
+
+/// Works out the weekday and the day of the year.
+fn Time.settle(mut t: Time) {
+    let n = day_number(t.year, t.month, t.day)
+    t.weekday = n + 4 - div_floor(n + 4, 7) * 7
+    t.yearday = n - day_number(t.year, 0, 1)
+}
+
+fn Time.seconds(t: Time) -> f64 {
+    (day_number(t.year, t.month, t.day) * 86_400 + t.hour * 3600 + t.minute * 60).to_f64() + t.second.floor()
+}
+
+fn Heap.time_array(mut h: Heap, t: Time) -> Val {
+    let out: Vec<Val> = []
+    for x in [t.year, t.month, t.day, t.hour, t.minute] { out.push(.Num { x: x.to_f64() }) }
+    out.push(.Num { x: t.second })
+    out.push(.Num { x: t.weekday.to_f64() })
+    out.push(.Num { x: t.yearday.to_f64() })
+    h.array(out)
+}
+
+fn Heap.read_time(mut h: Heap, v: Val, who: str) -> Time fails { Raised } {
+    let all = h.items(v)
+    let part: [f64; 8] = [0.0f64; 8]
+    for i in 0..std.num.min(all.len(), 8) {
+        if !is_num(all[i]) || h.num(all[i]).abs() > 1e15 { let t = "$who requires parsed datetime inputs"; fail h.raise(t) }
+        part[i] = h.num(all[i])
+    }
+    Time {
+        year: part[0].to_i64(), month: part[1].to_i64(), day: part[2].to_i64(), hour: part[3].to_i64(), minute: part[4].to_i64(),
+        second: part[5], weekday: part[6].to_i64(), yearday: part[7].to_i64(),
+    }
+}
+
+fn Heap.gmtime(mut h: Heap, v: Val) -> Val fails { Raised } {
+    if !is_num(v) { fail h.raise("gmtime() requires numeric inputs") }
+    let x = h.num(v)
+    if x.is_nan() || x.abs() > 1e14 { fail h.raise("error converting number of seconds since epoch to datetime") }
+    h.time_array(time_of(x))
+}
+
+fn Heap.mktime(mut h: Heap, v: Val) -> Val fails { Raised } {
+    if !(v is .Arr { .. }) { fail h.raise("mktime requires array inputs") }
+    let t = h.read_time(v, "mktime")?
+    .Num { x: t.seconds() }
+}
+
+fn Heap.strftime(mut h: Heap, v: Val, format: Val) -> Val fails { Raised } {
+    if !is_num(v) && !(v is .Arr { .. }) { fail h.raise("strftime/1 requires parsed datetime inputs") }
+    if !(format is .Str { .. }) { fail h.raise("strftime/1 requires a string format") }
+    let list = v
+    if is_num(v) { list = h.gmtime(v)? }
+    let t = h.read_time(list, "strftime/1")?
+    let out: Vec<u8> = []
+    push_time(mut out, t, h.text(format))
+    h.str(out)
+}
+
+fn push_padded(mut out: Vec<u8>, x: i64, width: u64, pad: u8) {
+    if x < 0 { out.push('-') }
+    let digits: Vec<u8> = []
+    push_int(mut digits, std.num.max(x, -x).to_u64())
+    for _ in std.num.min(digits.len(), width)..width { out.push(pad) }
+    out.push_bytes(digits)
+}
+
+/// Year and number of the ISO 8601 week.
+fn iso_week(t: Time) -> (i64, i64) {
+    let monday = (t.weekday + 6) % 7
+    let week = (t.yearday - monday + 10) / 7
+    if week < 1 { let last = Time { year: t.year - 1, month: 11, day: 31 }; last.settle(); return iso_week(last) }
+    if week == 53 {
+        let next = Time { year: t.year + 1, month: 0, day: 1 }
+        next.settle()
+        if next.weekday >= 1 && next.weekday <= 4 { return (t.year + 1, 1) }
+    }
+    (t.year, week)
+}
+
+fn push_time(mut out: Vec<u8>, t: Time, format: [u8]) {
+    let i: u64 = 0
+    while i < format.len {
+        if format[i] != '%' || i + 1 == format.len { out.push(format[i]); i += 1; continue }
+        let c = format[i + 1]
+        i += 2
+        let half = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+        let (weekday, month) = (std.num.clamp(t.weekday, 0, 6).to_u64(), std.num.clamp(t.month, 0, 11).to_u64())
+        match c {
+            'Y' => push_padded(mut out, t.year, 1, '0'),
+            'C' => push_padded(mut out, div_floor(t.year, 100), 2, '0'),
+            'y' => push_padded(mut out, t.year - div_floor(t.year, 100) * 100, 2, '0'),
+            'm' => push_padded(mut out, t.month + 1, 2, '0'),
+            'd' => push_padded(mut out, t.day, 2, '0'),
+            'e' => push_padded(mut out, t.day, 2, ' '),
+            'H' => push_padded(mut out, t.hour, 2, '0'),
+            'k' => push_padded(mut out, t.hour, 2, ' '),
+            'I' => push_padded(mut out, half, 2, '0'),
+            'l' => push_padded(mut out, half, 2, ' '),
+            'M' => push_padded(mut out, t.minute, 2, '0'),
+            'S' => push_padded(mut out, t.second.to_i64(), 2, '0'),
+            'j' => push_padded(mut out, t.yearday + 1, 3, '0'),
+            'u' => push_padded(mut out, if t.weekday == 0 { 7 } else { t.weekday }, 1, '0'),
+            'w' => push_padded(mut out, t.weekday, 1, '0'),
+            'U' => push_padded(mut out, (t.yearday + 7 - t.weekday) / 7, 2, '0'),
+            'W' => push_padded(mut out, (t.yearday + 7 - (t.weekday + 6) % 7) / 7, 2, '0'),
+            'V' => push_padded(mut out, iso_week(t).1, 2, '0'),
+            'G' => push_padded(mut out, iso_week(t).0, 1, '0'),
+            'g' => push_padded(mut out, iso_week(t).0 % 100, 2, '0'),
+            's' => push_padded(mut out, t.seconds().to_i64(), 1, '0'),
+            'A' => out.push_bytes(DAYS[weekday]),
+            'a' => out.push_bytes(DAYS[weekday][0..3]),
+            'B' => out.push_bytes(MONTHS[month]),
+            'b' | 'h' => out.push_bytes(MONTHS[month][0..3]),
+            'p' => out.push_bytes(if t.hour >= 12 { "PM" } else { "AM" }),
+            'P' => out.push_bytes(if t.hour >= 12 { "pm" } else { "am" }),
+            'Z' => out.push_bytes("UTC"),
+            'z' => out.push_bytes("+0000"),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            '%' => out.push('%'),
+            'D' | 'x' => push_time(mut out, t, "%m/%d/%y"),
+            'F' => push_time(mut out, t, "%Y-%m-%d"),
+            'T' | 'X' => push_time(mut out, t, "%H:%M:%S"),
+            'R' => push_time(mut out, t, "%H:%M"),
+            'r' => push_time(mut out, t, "%I:%M:%S %p"),
+            'c' => push_time(mut out, t, "%a %b %e %H:%M:%S %Y"),
+            _ => { out.push('%'); out.push(c) },
+        }
+    }
+}
+
+// ---- Reading ----
+
+struct Reader { text: Vec<u8>, at: u64 = 0, time: Time = Time {}, pm: Option<bool> = .None }
+
+fn Heap.strptime(mut h: Heap, v: Val, format: Val) -> Val fails { Raised } {
+    if !(v is .Str { .. }) || !(format is .Str { .. }) { fail h.raise("strptime/1 requires string inputs and arguments") }
+    let r = Reader { text: h.text(v).to_vec() }
+    if !r.follow(h.text(format)) || r.at != r.text.len() {
+        let t = "date \"${h.as_text(v)}\" does not match format \"${h.as_text(format)}\""
+        fail h.raise(t)
+    }
+    if r.pm is .Some(pm) { r.time.hour = r.time.hour % 12 + (if pm { 12 } else { 0 }) }
+    r.time.settle()
+    h.time_array(r.time)
+}
+
+fn Reader.blank(mut r: Reader) { while r.at < r.text.len() && is_space(r.text[r.at]) { r.at += 1 } }
+
+/// A number of at most `width` digits between `lo` and `hi`.
+fn Reader.number(mut r: Reader, width: u64, lo: i64, hi: i64) -> Option<i64> {
+    r.blank()
+    let from = r.at
+    let x: i64 = 0
+    while r.at < r.text.len() && r.at < from + width && is_digit(r.text[r.at]) { x = x * 10 + (r.text[r.at] - '0').to_i64(); r.at += 1 }
+    if r.at == from || x < lo || x > hi { .None } else { .Some(x) }
+}
+
+/// The number of the name at the cursor, in full or cut to three letters.
+fn Reader.name(mut r: Reader, names: [str]) -> Option<i64> {
+    r.blank()
+    let left = r.text.len() - r.at
+    for i in 0..names.len {
+        for n in [names[i].len(), 3u64] {
+            if left >= n { if std.bytes.eq_ignore_ascii_case(r.text, r.at, r.at + n, names[i][0..n].clone()) { r.at += n; return .Some(i.to_i64()) } }
+        }
+    }
+    .None
+}
+
+fn Reader.follow(mut r: Reader, format: [u8]) -> bool {
+    let i: u64 = 0
+    while i < format.len {
+        let c = format[i]
+        i += 1
+        if is_space(c) { r.blank(); continue }
+        if c != '%' || i == format.len {
+            if r.at >= r.text.len() || r.text[r.at] != c { return false }
+            r.at += 1
+            continue
+        }
+        if !r.field(format[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn Reader.field(mut r: Reader, c: u8) -> bool {
+    match c {
+        'Y' => { r.time.year = r.number(4, 0, 9999) ?? return false },
+        'y' => { let y = r.number(2, 0, 99) ?? return false; r.time.year = if y < 69 { 2000 + y } else { 1900 + y } },
+        'm' => { r.time.month = (r.number(2, 1, 12) ?? return false) - 1 },
+        'd' | 'e' => { r.time.day = r.number(2, 1, 31) ?? return false },
+        'H' | 'k' => { r.time.hour = r.number(2, 0, 23) ?? return false },
+        'I' | 'l' => { r.time.hour = r.number(2, 1, 12) ?? return false },
+        'M' => { r.time.minute = r.number(2, 0, 59) ?? return false },
+        'S' => { r.time.second = (r.number(2, 0, 60) ?? return false).to_f64() },
+        'j' => { let n = r.number(3, 1, 366) ?? return false; r.time.month = 0; r.time.day = n },
+        's' => { r.time = time_of((r.number(12, 0, 99_999_999_999) ?? return false).to_f64()) },
+        'b' | 'B' | 'h' => { r.time.month = r.name(MONTHS) ?? return false },
+        'a' | 'A' => { r.time.weekday = r.name(DAYS) ?? return false },
+        'p' | 'P' => { r.pm = .Some((r.half() ?? return false) == 1) },
+        'n' | 't' => r.blank(),
+        '%' => { if r.at >= r.text.len() || r.text[r.at] != '%' { return false }; r.at += 1 },
+        'F' => return r.follow("%Y-%m-%d"),
+        'D' | 'x' => return r.follow("%m/%d/%y"),
+        'T' | 'X' => return r.follow("%H:%M:%S"),
+        'R' => return r.follow("%H:%M"),
+        'r' => return r.follow("%I:%M:%S %p"),
+        'c' => return r.follow("%a %b %e %H:%M:%S %Y"),
+        'Z' => { while r.at < r.text.len() && is_word_start(r.text[r.at]) { r.at += 1 } },
+        'z' => return r.offset(),
+        _ => return false,
+    }
+    true
+}
+
+fn Reader.half(mut r: Reader) -> Option<i64> {
+    if r.at + 2 > r.text.len() || (r.text[r.at + 1] | 32) != 'm' { return .None }
+    let c = r.text[r.at] | 32
+    r.at += 2
+    if c == 'a' { .Some(0) } else if c == 'p' { .Some(1) } else { .None }
+}
+
+/// `Z`, `+0100` or `+01:00`. As in jq the offset is read and not applied.
+fn Reader.offset(mut r: Reader) -> bool {
+    if r.at >= r.text.len() { return false }
+    let c = r.text[r.at]
+    r.at += 1
+    if c == 'Z' { return true }
+    if c != '+' && c != '-' { return false }
+    if r.number(2, 0, 23).is_none() { return false }
+    if r.at < r.text.len() && r.text[r.at] == ':' { r.at += 1 }
+    r.number(2, 0, 59).is_some()
+}

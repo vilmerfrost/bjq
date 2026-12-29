@@ -1,0 +1,611 @@
+namespace bjq
+
+// All values live in one arena. A `Val` is a small copyable handle, so the machine can keep, drop and
+// restore values without counting references, and one truncation frees everything an input made.
+//
+// Arrays and objects are immutable to their holders, yet an update writes in place: the newest version owns
+// the block of slots, and the version before it becomes a note of the one slot that changed (Baker's
+// persistent arrays). Whoever reads an old version gets it copied out once. A chain of n updates costs O(n).
+
+pub const NONE: u32 = 0xFFFF_FFFFu32
+
+/// Objects up to this size are searched one key after the other.
+const LINEAR: u32 = 12
+
+@derive(Copy)
+pub enum Val {
+    Null,
+    Bool { b: bool },
+    Num { x: f64 },
+    /// A number whose text says more than its double, such as `1.0` or 100000000000000000001.
+    Lit { at: u32, len: u32 },
+    Str { at: u32, len: u32 },
+    Arr { id: u32 },
+    Obj { id: u32 },
+}
+
+/// A root (`next == NONE`) owns `cap` elements from slot `off`. A note says: like `next`, but slot `off` holds
+/// what is in slot `cap`; with `off == NONE` only the length differs.
+@derive(Copy)
+struct Node { next: u32, off: u32, len: u32, cap: u32, tab: u32 = 0, tabcap: u32 = 0 }
+
+/// What a filter raises: any value.
+@derive(Copy)
+pub struct Raised { v: Val }
+
+pub struct Heap {
+    bytes: Vec<u8> = [],
+    slots: Vec<Val> = [],
+    nodes: Vec<Node> = [],
+    /// Hash tables of large objects: entry number + 1, or 0.
+    tabs: Vec<u32> = [],
+    /// Elements of the containers that are being read.
+    tmp: Vec<Val> = [],
+    /// Values of a TOML or YAML file that wait for their turn, the next one last.
+    waiting: Vec<Val> = [],
+    /// Results that an edit keeps until it writes them.
+    kept: Vec<Val> = [],
+    /// Everything below these marks belongs to the program and is never written again.
+    keep_bytes: u64 = 0, keep_slots: u64 = 0, keep_nodes: u64 = 0, keep_tabs: u64 = 0,
+    /// A pool ran over its 32-bit range. The machine turns this into an error.
+    full: bool = false,
+    /// Two values were compared that are nested too deeply. Set by readers, so it is atomic.
+    lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+}
+
+pub fn Heap.new() -> Heap { Heap {} }
+
+/// Protects what is there now, before the first input.
+pub fn Heap.freeze(mut h: Heap) {
+    h.keep_bytes = h.bytes.len()
+    h.keep_slots = h.slots.len()
+    h.keep_nodes = h.nodes.len()
+    h.keep_tabs = h.tabs.len()
+}
+
+/// Forgets every value made since `freeze`.
+pub fn Heap.reset(mut h: Heap) {
+    h.bytes.truncate(h.keep_bytes)
+    h.slots.truncate(h.keep_slots)
+    h.nodes.truncate(h.keep_nodes)
+    h.tabs.truncate(h.keep_tabs)
+    h.full = false
+}
+
+pub fn Heap.used(h: Heap) -> u64 { h.bytes.len() + h.slots.len() * 16 + h.nodes.len() * 24 + h.tabs.len() * 4 }
+
+// ---- Text ----
+
+pub fn Heap.text(h: Heap, v: Val) -> [u8] from { h } {
+    match v { .Str { at, len } | .Lit { at, len } => h.bytes.view_of()[at.to_u64()..at.to_u64() + len.to_u64()], _ => "" }
+}
+
+const TEXT_LIMIT: u64 = 4_294_967_294
+
+pub fn Heap.str(mut h: Heap, s: [u8]) -> Val {
+    let at = h.bytes.len()
+    if at + s.len > TEXT_LIMIT { h.full = true; return .Str { at: 0, len: 0 } }
+    h.bytes.push_bytes(s)
+    .Str { at: at.to_u32(), len: s.len.to_u32() }
+}
+
+/// Text that is already at the end of the byte pool, from `at` on.
+fn Heap.str_tail(mut h: Heap, at: u64) -> Val {
+    if h.bytes.len() > TEXT_LIMIT { h.full = true; h.bytes.truncate(at); return .Str { at: 0, len: 0 } }
+    .Str { at: at.to_u32(), len: (h.bytes.len() - at).to_u32() }
+}
+
+/// Copies `n` bytes of the pool to its end.
+fn Heap.copy_bytes(mut h: Heap, at: u64, n: u64) {
+    if h.bytes.len() + n > TEXT_LIMIT { h.full = true; return }
+    let to = h.bytes.len()
+    h.bytes.resize_u8(to + n, 0)
+    h.bytes.copy_within(to, at, n)
+}
+
+/// Joins two texts. When `a` ends the pool it grows where it is, so building a long text stays linear.
+fn Heap.concat(mut h: Heap, a: Val, b: Val) -> Val {
+    let .Str { at: aa, len: al } = a else { return b }
+    let .Str { at: ba, len: bl } = b else { return a }
+    if bl == 0 { return a }
+    if al == 0 { return b }
+    let start = aa.to_u64()
+    if start + al.to_u64() != h.bytes.len() || start < h.keep_bytes {
+        start = h.bytes.len()
+        h.copy_bytes(aa.to_u64(), al.to_u64())
+    }
+    h.copy_bytes(ba.to_u64(), bl.to_u64())
+    if h.full { return .Str { at: 0, len: 0 } }
+    h.str_tail(start)
+}
+
+fn Heap.same_text(h: Heap, a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Str { at, len }, .Str { at: at2, len: len2 }) => len == len2 && (at == at2 || std.bytes.eq(h.text(a), h.text(b))),
+        _ => false,
+    }
+}
+
+// ---- Versions ----
+
+fn Heap.node(mut h: Heap, n: Node) -> u32 {
+    let id = h.nodes.len()
+    h.nodes.push(n)
+    id.to_u32()
+}
+
+fn Heap.push_slots(mut h: Heap, off: u64, n: u64) {
+    h.slots.reserve(n)
+    for i in off..off + n { let v = h.slots[i]; h.slots.push(v) }
+}
+
+fn Heap.pad_slots(mut h: Heap, n: u64) { for _ in 0..n { h.slots.push(.Null) } }
+
+/// The node that owns the block behind `id`, with the length of `id`. Slots may differ from those of `id`, keys never.
+fn Heap.owner(h: Heap, id: u32) -> Node {
+    let n = h.nodes[id.to_u64()]
+    let len = n.len
+    while n.next != NONE { n = h.nodes[n.next.to_u64()] }
+    Node { len, ..n }
+}
+
+/// Makes `id` own its slots and returns its node. `width` is 1 for arrays and 2 for objects.
+fn Heap.base(mut h: Heap, id: u32, width: u32) -> Node {
+    let n = h.nodes[id.to_u64()]
+    if n.next == NONE { return n }
+    let chain: Vec<Node> = []
+    while n.next != NONE { chain.push(n); n = h.nodes[n.next.to_u64()] }
+    let len = chain[0].len
+    let count = (len * width).to_u64()
+    let off = h.slots.len()
+    h.push_slots(n.off.to_u64(), count)
+    for back in 1..=chain.len() {
+        let c = chain[chain.len() - back]
+        if c.off != NONE && c.off.to_u64() < count { h.slots[off + c.off.to_u64()] = h.slots[c.cap.to_u64()] }
+    }
+    let own = Node { next: NONE, off: off.to_u32(), len, cap: len }
+    h.nodes[id.to_u64()] = own
+    own
+}
+
+/// One slot of `id`, without making a copy of a version that is only a few steps old.
+fn Heap.slot(mut h: Heap, id: u32, k: u32, width: u32) -> Val {
+    let n = h.nodes[id.to_u64()]
+    for _ in 0..4 {
+        if n.next == NONE { return h.slots[(n.off + k).to_u64()] }
+        if n.off == k { return h.slots[n.cap.to_u64()] }
+        n = h.nodes[n.next.to_u64()]
+    }
+    let own = h.base(id, width)
+    h.slots[(own.off + k).to_u64()]
+}
+
+/// The same for readers that must not change the heap.
+fn Heap.peek(h: Heap, id: u32, k: u32) -> Val {
+    let n = h.nodes[id.to_u64()]
+    while n.next != NONE {
+        if n.off == k { return h.slots[n.cap.to_u64()] }
+        n = h.nodes[n.next.to_u64()]
+    }
+    h.slots[(n.off + k).to_u64()]
+}
+
+/// A private copy with room for `cap` elements.
+fn Heap.fork(mut h: Heap, n: Node, cap: u32, width: u32) -> Node {
+    let used = (n.len * width).to_u64()
+    let off = h.slots.len()
+    h.push_slots(n.off.to_u64(), used)
+    h.pad_slots((cap * width).to_u64() - used)
+    Node { next: NONE, off: off.to_u32(), len: n.len, cap }
+}
+
+/// A version of `id` with slot `k` changed.
+fn Heap.with_slot(mut h: Heap, id: u32, k: u32, v: Val, width: u32) -> u32 {
+    let n = h.base(id, width)
+    if id.to_u64() < h.keep_nodes {
+        let own = h.fork(n, n.len, width)
+        h.slots[(own.off + k).to_u64()] = v
+        return h.node(own)
+    }
+    let place = (n.off + k).to_u64()
+    let old = h.slots[place]
+    h.slots.push(old)
+    let note = (h.slots.len() - 1).to_u32()
+    h.slots[place] = v
+    let new = h.node(n)
+    h.nodes[id.to_u64()] = Node { next: new, off: k, len: n.len, cap: note }
+    new
+}
+
+/// A node like `n` with room for one more element.
+fn Heap.roomy(mut h: Heap, n: Node, width: u32) -> Node {
+    if n.len < n.cap { return n }
+    let more = if n.cap < 4 { 4u32 } else { n.cap }
+    let end = (n.off + n.cap * width).to_u64()
+    if end == h.slots.len() && n.off.to_u64() >= h.keep_slots {
+        h.pad_slots((more * width).to_u64())
+        return Node { cap: n.cap + more, ..n }
+    }
+    let own = h.fork(n, n.len + more, width)
+    Node { tab: n.tab, tabcap: n.tabcap, ..own }
+}
+
+/// A version of `id` with one more element, still to be written, and the slot where it starts.
+fn Heap.grown(mut h: Heap, id: u32, width: u32) -> (u32, u64) {
+    let n = h.base(id, width)
+    if id.to_u64() < h.keep_nodes { n = Node { cap: n.len, tab: 0, tabcap: 0, ..n } }
+    let r = h.roomy(n, width)
+    let new = h.node(Node { len: r.len + 1, ..r })
+    // Both versions share the block, so the old one may no longer own it.
+    if r.off == n.off && id.to_u64() >= h.keep_nodes { h.nodes[id.to_u64()] = Node { next: new, off: NONE, len: n.len, cap: 0 } }
+    (new, (r.off + r.len * width).to_u64())
+}
+
+// ---- Arrays ----
+
+pub fn Heap.array(mut h: Heap, items: [Val]) -> Val {
+    let off = h.slots.len().to_u32()
+    for v in items { h.slots.push(v) }
+    let len = items.len.to_u32()
+    .Arr { id: h.node(Node { next: NONE, off, len, cap: len }) }
+}
+
+pub fn Heap.len(h: Heap, v: Val) -> u32 {
+    match v { .Arr { id } | .Obj { id } => h.nodes[id.to_u64()].len, _ => 0 }
+}
+
+pub fn Heap.at(mut h: Heap, arr: Val, i: u32) -> Val {
+    let .Arr { id } = arr else { return .Null }
+    if i < h.nodes[id.to_u64()].len { h.slot(id, i, 1) } else { .Null }
+}
+
+pub fn Heap.push(mut h: Heap, arr: Val, v: Val) -> Val {
+    let .Arr { id } = arr else { return h.array([v]) }
+    let (new, at) = h.grown(id, 1)
+    h.slots[at] = v
+    .Arr { id: new }
+}
+
+/// Appends to an array that nobody else has seen yet.
+fn Heap.push_own(mut h: Heap, id: u32, v: Val) {
+    let n = h.roomy(h.nodes[id.to_u64()], 1)
+    h.slots[(n.off + n.len).to_u64()] = v
+    n.len += 1
+    h.nodes[id.to_u64()] = n
+}
+
+/// Sets one element. Missing ones before it become null.
+fn Heap.put(mut h: Heap, arr: Val, i: u32, v: Val) -> Val {
+    let .Arr { id } = arr else { return arr }
+    let len = h.nodes[id.to_u64()].len
+    if i < len { return .Arr { id: h.with_slot(id, i, v, 1) } }
+    if i == len { return h.push(arr, v) }
+    let n = h.base(id, 1)
+    let own = h.fork(n, i + 1, 1)
+    h.slots[(own.off + i).to_u64()] = v
+    .Arr { id: h.node(Node { len: i + 1, ..own }) }
+}
+
+/// The elements `from..to` as a new array.
+pub fn Heap.part(mut h: Heap, arr: Val, from: u32, to: u32) -> Val {
+    let .Arr { id } = arr else { return arr }
+    let n = h.base(id, 1)
+    if from == 0 && to == n.len { return arr }
+    let off = h.slots.len()
+    h.push_slots((n.off + from).to_u64(), (to - from).to_u64())
+    .Arr { id: h.node(Node { next: NONE, off: off.to_u32(), len: to - from, cap: to - from }) }
+}
+
+pub fn Heap.items(mut h: Heap, arr: Val) -> Vec<Val> {
+    let .Arr { id } = arr else { return [] }
+    let n = h.base(id, 1)
+    h.slots.view_of()[n.off.to_u64()..(n.off + n.len).to_u64()].to_vec()
+}
+
+fn Heap.join_arrays(mut h: Heap, a: Val, b: Val) -> Val {
+    let (la, lb) = (h.len(a), h.len(b))
+    if lb == 0 { return a }
+    if la == 0 { return b }
+    let out = a
+    if lb <= 8 || lb < la {
+        for i in 0..lb { let v = h.at(b, i); out = h.push(out, v) }
+        return out
+    }
+    let all = h.items(a)
+    for v in h.items(b) { all.push(v) }
+    h.array(all)
+}
+
+// ---- Objects ----
+
+@overflow(wrap)
+fn hash_text(s: [u8]) -> u32 {
+    let x: u64 = 0xcbf2_9ce4_8422_2325
+    for b in s { x = (x ^ b.to_u64()) * 0x100_0000_01b3 }
+    (x ^ (x >> 32)).to_u32()
+}
+
+/// Fills a hash table for the entries of `n`. False when two keys are the same.
+fn Heap.index_keys(mut h: Heap, mut n: Node) -> bool {
+    let cap: u32 = 32
+    while cap < n.len * 2 + 2 { cap *= 2 }
+    let tab = h.tabs.len()
+    h.tabs.reserve(cap.to_u64())
+    for _ in 0..cap { h.tabs.push(0) }
+    n.tab = tab.to_u32()
+    n.tabcap = cap
+    for i in 0..n.len {
+        let key = h.slots[(n.off + i * 2).to_u64()]
+        let at = hash_text(h.text(key)) & (cap - 1)
+        loop {
+            let e = h.tabs[tab + at.to_u64()]
+            if e == 0 { break }
+            if h.same_text(h.slots[(n.off + (e - 1) * 2).to_u64()], key) { return false }
+            at = (at + 1) & (cap - 1)
+        }
+        h.tabs[tab + at.to_u64()] = i + 1
+    }
+    true
+}
+
+/// The number of the entry with this key in the block of `n`, or `NONE`.
+fn Heap.search(h: Heap, n: Node, key: [u8]) -> u32 {
+    let klen = key.len.to_u32()
+    if n.tabcap == 0 {
+        for i in 0..n.len {
+            if h.slots[(n.off + i * 2).to_u64()] is .Str { at, len } {
+                if len == klen && std.bytes.eq(h.bytes.view_of()[at.to_u64()..(at + len).to_u64()], key) { return i }
+            }
+        }
+        return NONE
+    }
+    let at = hash_text(key) & (n.tabcap - 1)
+    loop {
+        let e = h.tabs[(n.tab + at).to_u64()]
+        if e == 0 { return NONE }
+        // The table may know later entries than this version has.
+        if std.bytes.eq(h.text(h.slots[(n.off + (e - 1) * 2).to_u64()]), key) { return if e <= n.len { e - 1 } else { NONE } }
+        at = (at + 1) & (n.tabcap - 1)
+    }
+}
+
+fn Heap.find(mut h: Heap, id: u32, key: Val) -> u32 {
+    let n = h.owner(id)
+    if n.tabcap == 0 && n.len > LINEAR {
+        // The table belongs to the block, so it is kept at the node that owns the block.
+        let root = id
+        while h.nodes[root.to_u64()].next != NONE { root = h.nodes[root.to_u64()].next }
+        if root.to_u64() >= h.keep_nodes {
+            let r = h.nodes[root.to_u64()]
+            let _ = h.index_keys(mut r)
+            h.nodes[root.to_u64()] = r
+            n = Node { len: n.len, ..r }
+        }
+    }
+    h.search(n, h.text(key))
+}
+
+pub fn Heap.object(mut h: Heap) -> Val { .Obj { id: h.node(Node { next: NONE, off: h.slots.len().to_u32(), len: 0, cap: 0 }) } }
+
+/// The value of a key.
+pub fn Heap.get(mut h: Heap, obj: Val, key: Val) -> Option<Val> {
+    let .Obj { id } = obj else { return .None }
+    let i = h.find(id, key)
+    if i == NONE { return .None }
+    .Some(h.slot(id, i * 2 + 1, 2))
+}
+
+/// The value of a key given as text.
+pub fn Heap.field(mut h: Heap, obj: Val, key: str) -> Option<Val> {
+    let .Obj { id } = obj else { return .None }
+    let i = h.search(h.owner(id), key)
+    if i == NONE { return .None }
+    .Some(h.slot(id, i * 2 + 1, 2))
+}
+
+pub fn Heap.set(mut h: Heap, obj: Val, key: Val, v: Val) -> Val {
+    let .Obj { id } = obj else { return obj }
+    let i = h.find(id, key)
+    if i != NONE { return .Obj { id: h.with_slot(id, i * 2 + 1, v, 2) } }
+    let (new, at) = h.grown(id, 2)
+    h.slots[at] = key
+    h.slots[at + 1] = v
+    let n = h.nodes[new.to_u64()]
+    if n.tabcap > 0 {
+        if n.len * 2 > n.tabcap { n.tabcap = 0 } else {
+            let p = hash_text(h.text(key)) & (n.tabcap - 1)
+            while h.tabs[(n.tab + p).to_u64()] != 0 { p = (p + 1) & (n.tabcap - 1) }
+            h.tabs[(n.tab + p).to_u64()] = n.len
+        }
+        h.nodes[new.to_u64()] = n
+    }
+    .Obj { id: new }
+}
+
+/// Entry `i` in the order of insertion.
+pub fn Heap.entry(mut h: Heap, obj: Val, i: u32) -> (Val, Val) {
+    let .Obj { id } = obj else { return (.Null, .Null) }
+    (h.slot(id, i * 2, 2), h.slot(id, i * 2 + 1, 2))
+}
+
+/// A new object from pairs of key and value whose keys all differ.
+fn Heap.object_of(mut h: Heap, pairs: [Val]) -> Val {
+    let off = h.slots.len().to_u32()
+    for v in pairs { h.slots.push(v) }
+    let len = (pairs.len / 2).to_u32()
+    .Obj { id: h.node(Node { next: NONE, off, len, cap: len }) }
+}
+
+pub fn Heap.pairs(mut h: Heap, obj: Val) -> Vec<Val> {
+    let .Obj { id } = obj else { return [] }
+    let n = h.base(id, 2)
+    h.slots.view_of()[n.off.to_u64()..(n.off + n.len * 2).to_u64()].to_vec()
+}
+
+fn Heap.without(mut h: Heap, obj: Val, key: Val) -> Val {
+    let .Obj { id } = obj else { return obj }
+    let i = h.find(id, key)
+    if i == NONE { return obj }
+    let all = h.pairs(obj)
+    let left: Vec<Val> = Vec.with_capacity(all.len())
+    for k in 0..all.len() { if k / 2 != i.to_u64() { left.push(all[k]) } }
+    h.object_of(left)
+}
+
+/// The entry numbers of an object in the order of its keys.
+pub fn Heap.sorted(h: Heap, obj: Val) -> Vec<u32> {
+    let .Obj { id } = obj else { return [] }
+    let order: Vec<u32> = Vec.with_capacity(h.len(obj).to_u64())
+    for i in 0..h.len(obj) { order.push(i) }
+    let n = h.owner(id)
+    order.sort_by({ (a: u32, b: u32) -> Ordering =>
+        std.bytes.cmp(h.text(h.slots[(n.off + a * 2).to_u64()]), h.text(h.slots[(n.off + b * 2).to_u64()]))
+    })
+    order
+}
+
+// ---- Order ----
+
+fn rank(v: Val) -> u8 {
+    match v {
+        .Null => 0,
+        .Bool { b } => if b { 2 } else { 1 },
+        .Num { .. } | .Lit { .. } => 3,
+        .Str { .. } => 4,
+        .Arr { .. } => 5,
+        .Obj { .. } => 6,
+    }
+}
+
+pub fn Heap.num(h: Heap, v: Val) -> f64 {
+    match v { .Num { x } => x, .Lit { .. } => literal_value(h.text(v)), _ => 0.0 }
+}
+
+/// The order of jq: null, false, true, numbers, strings, arrays, objects.
+pub fn Heap.cmp(h: Heap, a: Val, b: Val) -> Ordering { h.cmp_at(a, b, 0) }
+
+fn Heap.cmp_at(h: Heap, a: Val, b: Val, depth: u32) -> Ordering {
+    let (ra, rb) = (rank(a), rank(b))
+    if ra != rb { return ra.cmp(rb) }
+    match ra {
+        3 => {
+            let (x, y) = (h.num(a), h.num(b))
+            // nan is below every number, itself included.
+            if x < y || x.is_nan() { .Less } else if x == y { if a is .Lit { .. } && b is .Lit { .. } { cmp_decimal(h.text(a), h.text(b)) } else { .Equal } } else { .Greater }
+        },
+        4 => std.bytes.cmp(h.text(a), h.text(b)),
+        5 | 6 if depth > MAX_DEPTH => { h.lost.store(true, .Relaxed); .Equal },
+        5 => h.cmp_arrays(a, b, depth),
+        6 => h.cmp_objects(a, b, depth),
+        _ => .Equal,
+    }
+}
+
+fn Heap.cmp_arrays(h: Heap, a: Val, b: Val, depth: u32) -> Ordering {
+    let (.Arr { id: ia }, .Arr { id: ib }) = (a, b) else { return .Equal }
+    if ia == ib { return .Equal }
+    let (la, lb) = (h.len(a), h.len(b))
+    for i in 0..std.num.min(la, lb) {
+        let c = h.cmp_at(h.peek(ia, i), h.peek(ib, i), depth + 1)
+        if !(c is .Equal) { return c }
+    }
+    la.cmp(lb)
+}
+
+fn Heap.cmp_objects(h: Heap, a: Val, b: Val, depth: u32) -> Ordering {
+    let (.Obj { id: ia }, .Obj { id: ib }) = (a, b) else { return .Equal }
+    if ia == ib { return .Equal }
+    let (ka, kb) = (h.sorted(a), h.sorted(b))
+    for i in 0..std.num.min(ka.len(), kb.len()) {
+        let c = std.bytes.cmp(h.text(h.peek(ia, ka[i] * 2)), h.text(h.peek(ib, kb[i] * 2)))
+        if !(c is .Equal) { return c }
+    }
+    if ka.len() != kb.len() { return ka.len().cmp(kb.len()) }
+    for i in 0..ka.len() {
+        let c = h.cmp_at(h.peek(ia, ka[i] * 2 + 1), h.peek(ib, kb[i] * 2 + 1), depth + 1)
+        if !(c is .Equal) { return c }
+    }
+    .Equal
+}
+
+pub fn Heap.equal(h: Heap, a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Num { x }, .Num { x: y }) => x == y,
+        (.Str { .. }, .Str { .. }) => h.same_text(a, b),
+        _ => h.cmp(a, b) is .Equal,
+    }
+}
+
+pub fn truthy(v: Val) -> bool { !(v is .Null) && !(v is .Bool { b: false }) }
+
+pub fn kind_name(v: Val) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Num { .. } | .Lit { .. } => "number",
+        .Str { .. } => "string",
+        .Arr { .. } => "array",
+        .Obj { .. } => "object",
+    }
+}
+
+// ---- Collection ----
+
+/// Moves the values that are still in use to a new arena. Only long runs over one input ever need it.
+struct Mover {
+    to: Heap, nodes: Vec<u32>, texts: Map<u64, u32>,
+    /// Blocks whose slots are still to be moved: old place, new place, count. A queue, so that depth costs no stack.
+    open: Vec<(u64, u64, u64)> = [],
+}
+
+fn Heap.mover(h: Heap) -> Mover {
+    let to = Heap {
+        bytes: h.bytes.view_of()[0..h.keep_bytes].to_vec(), slots: h.slots.view_of()[0..h.keep_slots].to_vec(),
+        nodes: h.nodes.view_of()[0..h.keep_nodes].to_vec(), tabs: h.tabs.view_of()[0..h.keep_tabs].to_vec(),
+    }
+    to.freeze()
+    Mover { to: move to, nodes: Vec.filled(h.nodes.len(), NONE), texts: Map.new() }
+}
+
+fn Mover.text(mut m: Mover, h: Heap, at: u32, len: u32) -> u32 {
+    if (at + len).to_u64() <= h.keep_bytes { return at }
+    let id = (at.to_u64() << 32) | len.to_u64()
+    if m.texts.get_view(id) is .Some(new) { return new }
+    let new = m.to.bytes.len().to_u32()
+    m.to.bytes.push_bytes(h.bytes.view_of()[at.to_u64()..(at + len).to_u64()])
+    m.texts.insert(id, new)
+    new
+}
+
+fn Mover.block(mut m: Mover, mut h: Heap, id: u32, width: u32) -> u32 {
+    let i = id.to_u64()
+    if i < h.keep_nodes { return id }
+    if m.nodes[i] != NONE { return m.nodes[i] }
+    let n = h.base(id, width)
+    let off = m.to.slots.len()
+    let new = m.to.node(Node { next: NONE, off: off.to_u32(), len: n.len, cap: n.len })
+    m.nodes[i] = new
+    let count = (n.len * width).to_u64()
+    m.to.pad_slots(count)
+    m.open.push((n.off.to_u64(), off, count))
+    new
+}
+
+/// Moves what the values moved so far lead to.
+fn Mover.finish(mut m: Mover, mut h: Heap) {
+    while m.open.len() > 0 {
+        let (from, to, count) = m.open[m.open.len() - 1]
+        m.open.truncate(m.open.len() - 1)
+        for k in 0..count { let v = m.move_val(mut h, h.slots[from + k]); m.to.slots[to + k] = v }
+    }
+}
+
+fn Mover.move_val(mut m: Mover, mut h: Heap, v: Val) -> Val {
+    match v {
+        .Str { at, len } => .Str { at: m.text(h, at, len), len },
+        .Lit { at, len } => .Lit { at: m.text(h, at, len), len },
+        .Arr { id } => .Arr { id: m.block(mut h, id, 1) },
+        .Obj { id } => .Obj { id: m.block(mut h, id, 2) },
+        _ => v,
+    }
+}

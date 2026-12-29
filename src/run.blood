@@ -1,0 +1,285 @@
+namespace bjq
+
+// Runs a filter over its inputs and writes the results.
+
+/// Results wait here, so that a long run needs few writes.
+struct Printer { out: Vec<u8> = [], style: Style, raw: bool, join: bool, unbuffered: bool }
+
+const FLUSH_AT: u64 = 65_536
+
+fn Printer.flush(mut p: Printer) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.out.is_empty() { return }
+    std.sys.Stdio.write_out(p.out)?
+    p.out.clear()
+}
+
+fn Printer.print(mut p: Printer, h: Heap, v: Val) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.raw && v is .Str { .. } { p.out.push_bytes(h.text(v)) } else { h.write_json(v, p.style, mut p.out) }
+    if !p.join { p.out.push('\n') }
+    if p.unbuffered || p.out.len() >= FLUSH_AT { p.flush()? }
+}
+
+// ---- Setup ----
+
+/// One JSON value and nothing else.
+fn Heap.whole_json(mut h: Heap, text: [u8]) -> Option<Val> {
+    let at: u64 = 0
+    let v = try { h.read_json(text, mut at, true)? } catch { BadJson { .. } => return .None }
+    skip_space(text, mut at)
+    if at < text.len { .None } else { .Some(v) }
+}
+
+/// Every JSON value of a text.
+fn Heap.all_json(mut h: Heap, text: [u8]) -> Val fails { BadJson } {
+    let at: u64 = 0
+    let all: Vec<Val> = []
+    loop {
+        skip_space(text, mut at)
+        if at >= text.len { return h.array(all) }
+        all.push(h.read_json(text, mut at, true)?)
+    }
+}
+
+/// Why a run cannot start, and the exit status that says so.
+pub struct Stopped { why: str, code: u8 }
+
+fn load(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Stopped } {
+    try { read_file(path)? } catch {
+        Refusal.Fenced { why } => fail Stopped { why: "$path is off limits: $why", code: 3 },
+        Refusal.Missing { why } => fail Stopped { why: "Could not open $path: $why", code: 2 },
+    }
+}
+
+fn value_of(n: Named, mut h: Heap) -> Val needs { std.sys.Fs } fails { Stopped } {
+    match n.how {
+        .Text => h.str(n.text),
+        .Json => h.whole_json(n.text) ?? fail Stopped { why: if n.name.is_empty() { "invalid JSON text passed to --jsonargs" } else { "invalid JSON text passed to --argjson ${n.name}" }, code: 2 },
+        .FileText => { let b = load(n.text)?; h.str(std.text.from_utf8_lossy(b)) },
+        .FileJson => { let b = load(n.text)?; try { h.all_json(b)? } catch { BadJson { why, .. } => fail Stopped { why: "Bad JSON in --slurpfile ${n.name} ${n.text}: $why", code: 2 } } },
+    }
+}
+
+/// The variables of the command line. The first of two with one name wins, as in jq.
+fn variables(o: Options, mut h: Heap) -> Vec<(str, Val)> needs { std.sys.Fs } fails { Stopped } {
+    let out: Vec<(str, Val)> = []
+    let named = h.object()
+    for n in o.named {
+        let known = false
+        for (name, _) in out { if name == n.name { known = true } }
+        if known { continue }
+        let v = value_of(n, mut h)?
+        out.push((n.name.clone(), v))
+        let key = h.str(n.name)
+        named = h.set(named, key, v)
+    }
+    let positional: Vec<Val> = []
+    for n in o.positional { positional.push(value_of(n, mut h)?) }
+    let list = h.array(positional)
+    let (kp, kn) = (h.str("positional"), h.str("named"))
+    out.push(("ARGS", h.object_of([kp, list, kn, named])))
+    out
+}
+
+/// The message for a filter that does not compile, with the place in its text.
+fn filter_error(src: [u8], e: BadFilter) -> str {
+    if e.at > src.len { return "${e.why}\n    ${std.text.from_utf8_lossy(src)}" }
+    let start = e.at
+    while start > 0 && src[start - 1] != '\n' { start -= 1 }
+    let end = std.bytes.find_byte(src, start, src.len, '\n')
+    let line = std.bytes.count_byte(src[0..start], '\n') + 1
+    let column = chars(src[start..e.at]) + 1
+    let out = "${e.why} at line $line, column $column\n    ${std.text.from_utf8_lossy(src[start..end])}\n    "
+    for _ in 1..column { out.push(" ") }
+    out.push("^")
+    out
+}
+
+/// The filter of a run as code, with its constants and variables in `h`.
+pub fn prepare(o: Options, mut h: Heap) -> Program needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    let text: Vec<u8> = []
+    if o.filter_file is .Some(path) {
+        if path == "-" { fail Stopped { why: "the filter cannot come from standard input", code: 2 } }
+        text = load(path)?.view_of().to_vec()
+    } else if o.filter is .Some(f) { text = std.bytes.of_str(f) } else {
+        if std.sys.Stdio.is_tty(0) { fail Stopped { why: "no filter given. Use bjq --help for the flags.", code: 2 } }
+        text.push('.')
+    }
+    if !std.bytes.is_valid_utf8(text) { fail Stopped { why: "the filter is not UTF-8 text", code: 2 } }
+    let globals = variables(o, mut h)?
+    let prog = try { compile(text, globals, mut h)? } catch { e => fail Stopped { why: filter_error(text, e), code: 3 } }
+    if h.full { fail Stopped { why: "the filter and its variables are too large", code: 2 } }
+    h.freeze()
+    prog
+}
+
+// ---- The run ----
+
+linear struct Runner {
+    m: Machine, s: Source, p: Printer,
+    /// The status of the last input, as in jq: an error in an earlier input does not fail the run.
+    code: u8 = 0,
+    /// A file that could not be opened.
+    missing: bool = false,
+    /// The last result, for `-e`.
+    last: Option<bool> = .None,
+    stop: bool = false,
+    /// Results go to `kept` of the heap instead of standard output.
+    keep: bool = false,
+    /// Inputs so far, and whether any of them failed.
+    values: u64 = 0, failed: bool = false,
+}
+
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bjq: error$text") }
+
+fn Runner.place(mut r: Runner) -> str {
+    if r.s.next_file == 0 { return "<unknown>" }
+    "${r.s.title()}:${r.s.line()}"
+}
+
+/// Reads the next input. What cannot be opened is reported and passed over.
+fn Runner.read(mut r: Runner, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BadInput } {
+    loop {
+        // Whoever waits for the results sees them before this waits for more.
+        if r.s.is_dry() { r.p.flush()? }
+        try { return r.s.read(mut h)? } catch {
+            BadInput { why, fenced, fatal } => {
+                if fatal { r.stop = true; if fenced { r.code = 3 }; fail BadInput { why, fenced, fatal } }
+                r.p.flush()?
+                complain(": $why")
+                r.missing = true
+            },
+        }
+    }
+}
+
+/// Answers what the machine asks for.
+fn Runner.serve(mut r: Runner, what: Need, v: Val, mut h: Heap) -> Event needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let answer = match what {
+        .Input | .Inputs => {
+            let found = try { r.read(mut h)? } catch {
+                BadInput { why, fenced, .. } => {
+                    // No `try` may hide that a secret was asked for.
+                    if fenced { r.p.flush()?; complain(": $why"); r.failed = true; return .Done }
+                    let e = h.str(why)
+                    return r.m.refuse(e, mut h)
+                },
+                _ => ?,
+            }
+            if found is .Some(x) { x } else if what == Need.Inputs { return r.m.next(mut h) } else { let e = h.str("break"); return r.m.refuse(e, mut h) }
+        },
+        .Debug => {
+            r.p.flush()?
+            let head = h.str("DEBUG:")
+            let line = h.array([head, v])
+            std.sys.Stdio.eprintln(h.show(line))
+            v
+        },
+        .Stderr => {
+            r.p.flush()?
+            if v is .Str { .. } { std.sys.Stdio.write_err_bytes(h.text(v))? } else { std.sys.Stdio.write_err_bytes(h.show(v))? }
+            v
+        },
+        .Now => Val.Num { x: std.sys.Clock.wall().ns.to_f64() / 1e9 },
+        .FileName => if r.s.name is .Some(n) { h.str(n) } else { Val.Null },
+        .LineNumber => Val.Num { x: r.s.line().to_f64() },
+        .Env => {
+            let mark = h.tmp.len()
+            for pair in std.os.environ_bytes() {
+                let data = pair.view_of()
+                let eq = std.bytes.find_byte(data, 0, data.len, '=')
+                if eq >= data.len { continue }
+                let (k, x) = (h.str(std.text.from_utf8_lossy(data[0..eq])), h.str(std.text.from_utf8_lossy(data[eq + 1..])))
+                h.tmp.push(k)
+                h.tmp.push(x)
+            }
+            h.object_from_tmp(mark)
+        },
+        .Halt => { r.stop = true; r.code = 0; r.last = .None; return .Done },
+        .HaltError => {
+            let (x, code) = (h.at(v, 0), h.at(v, 1))
+            if !is_num(code) { let t = "${h.brief(x)} halt_error/1: number required"; let e = h.str(t); return r.m.refuse(e, mut h) }
+            r.p.flush()?
+            match x {
+                .Null => (),
+                .Str { .. } => std.sys.Stdio.write_err_bytes(h.text(x))?,
+                _ => std.sys.Stdio.eprintln(h.show(x)),
+            }
+            r.stop = true
+            r.code = (h.num(code).to_i64() & 255).to_u8()
+            return .Done
+        },
+    }
+    r.m.answer(answer, mut h)
+}
+
+/// Runs the filter on one input.
+fn Runner.one(mut r: Runner, v: Val, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    r.values += 1
+    r.m.start(v)
+    r.code = 0
+    let e = r.m.run(mut h)
+    loop {
+        match e {
+            .Out { v: x } => { if r.keep { h.kept.push(x) } else { r.p.print(h, x)? }; r.last = .Some(truthy(x)); e = r.m.next(mut h) },
+            .Ask { what, v: x } => e = r.serve(what, x, mut h)?,
+            .Failed { v: x } => {
+                r.p.flush()?
+                let at = r.place()
+                if x is .Str { .. } { complain(" (at $at): ${std.text.from_utf8_lossy(h.text(x))}") } else { complain(" (at $at) (not a string): ${h.show(x)}") }
+                r.code = 5
+                r.failed = true
+                if r.keep { r.stop = true }
+                return
+            },
+            .Done => return,
+        }
+    }
+}
+
+/// All inputs at once, for `--slurp`.
+fn Runner.slurp(mut r: Runner, o: Options, mut h: Heap) -> Val needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BadInput } {
+    if o.syntax == Syntax.Raw {
+        let all: Vec<u8> = []
+        r.s.read_all(mut all)?
+        return h.str(std.text.from_utf8_lossy(all))
+    }
+    let all: Vec<Val> = []
+    loop { if r.read(mut h)? is .Some(v) { all.push(v) } else { return h.array(all) } }
+}
+
+fn Runner.go(mut r: Runner, o: Options, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    try {
+        if o.no_input { r.one(.Null, mut h)? }
+        else if o.slurp { let v = r.slurp(o, mut h)?; r.one(v, mut h)? }
+        else {
+            while !r.stop {
+                if h.waiting.is_empty() && !r.keep { h.reset() }
+                let .Some(v) = r.read(mut h)? else { break }
+                r.one(v, mut h)?
+            }
+        }
+    } catch {
+        BadInput { why, fenced, .. } => { r.p.flush()?; complain(": $why"); r.failed = true; r.code = if fenced { 3 } else { 5 } },
+        _ => ?,
+    }
+    r.p.flush()?
+}
+
+/// `bjq FILTER [FILE...]`. Returns the exit status.
+pub fn query(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let h = Heap.new()
+    let prog = try { prepare(o, mut h)? } catch { Stopped { why, code } => { complain(": $why"); return code } }
+    let r = Runner {
+        m: Machine.new(move prog), s: Source.new(o.files, o.syntax),
+        p: Printer { style: o.style, raw: o.raw, join: o.join, unbuffered: o.unbuffered },
+    }
+    let failed: Option<std.sys.IoError> = .None
+    try { r.go(o, mut h)? } catch { e => failed = .Some(move e) }
+    let Runner { s, code, missing, last, .. } = move r
+    Source.close(move s)
+    if move failed is .Some(e) { fail move e }
+    if code != 0 { return code }
+    if missing { return 2 }
+    if !o.status { return 0 }
+    match last { .None => 4, .Some(good) => if good { 0 } else { 1 } }
+}

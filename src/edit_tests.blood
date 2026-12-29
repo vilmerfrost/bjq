@@ -1,0 +1,148 @@
+namespace bjq
+
+/// The text after an edit with new values given as JSON, one for each document.
+fn edited(kind: Syntax, text: str, new: Vec<str>) -> str fails { BadText, BadJson, NoEdit } {
+    let h = Heap.new()
+    let values: Vec<Val> = []
+    for s in new { let at: u64 = 0; values.push(h.read_json(std.bytes.of_str(s), mut at, true)?) }
+    let old = h.documents(std.bytes.of_str(text), kind)?
+    let out = h.new_text(text, kind, old, values)?
+    let again = h.documents(std.bytes.of_str(out), kind)?
+    assert again.len() == values.len()
+    for i in 0..values.len() { assert h.equal(again[i], values[i]) }
+    out
+}
+
+test "changes: elements that stay are not touched" {
+    let h = Heap.new()
+    for (a, b, want) in [("[1,2,3,4]", "[1,3,4,5]", "insert .[4]; del .[1]"), ("[1,2]", "[0,1,2]", "insert .[0]"), ("{\"a\":1,\"b\":[1]}", "{\"b\":[2],\"c\":3}", "del .a; set .b[0]; set .c"), ("{\"a\":1}", "{\"b\":1}", "set ."), ("[]", "[1]", "set ."), ("[1]", "[1]", "")] {
+        let (i, j) = (0u64, 0u64)
+        let (x, y) = (h.read_json(std.bytes.of_str(a), mut i, true)?, h.read_json(std.bytes.of_str(b), mut j, true)?)
+        let words: Vec<str> = []
+        for c in h.changes(x, y) {
+            words.push(match c.what { .Set { .. } => "set ${path_text(c.path)}", .Del => "del ${path_text(c.path)}", .Insert { at, .. } => "insert ${path_text(c.path)}[$at]" })
+        }
+        assert std.text.join(words, "; ") == want
+    }
+}
+
+test "TOML: values change, comments stay" {
+    let text = "# head\na = 1 # one\n\n[t]\nlist = [\n  1, # first\n  2\n]\n"
+    assert edited(.Toml, text, ["{\"a\":2,\"t\":{\"list\":[1,2]}}"])? == text.replace("a = 1", "a = 2")
+    assert edited(.Toml, text, ["{\"a\":1,\"t\":{\"list\":[1,2,3]}}"])? == text.replace("  2\n", "  2,\n  3\n")
+    assert edited(.Toml, text, ["{\"a\":1,\"t\":{\"list\":[0,1,2]}}"])? == text.replace("  1, #", "  0,\n  1, #")
+    assert edited(.Toml, text, ["{\"a\":1,\"t\":{\"list\":[1,2]},\"u\":{\"v\":{\"w\":true}}}"])? == "$text\n[u.v]\nw = true\n"
+    assert edited(.Toml, "a = [1]\n", ["{\"a\":[1,\"x\\\"y\",{\"k k\":[1.5]}]}"])? == "a = [1, \"x\\\"y\", { \"k k\" = [1.5] }]\n"
+    assert edited(.Toml, "a = 1\r\nb = 2\r\n", ["{\"a\":1,\"b\":3}"])? == "a = 1\r\nb = 3\r\n"
+}
+
+test "TOML: what it cannot say is refused" {
+    for new in ["{\"a\":null}", "[1]", "{\"a\":[1,null]}"] {
+        assert (try { let _ = edited(.Toml, "a = 1\n", [new.clone()])?; false } catch { NoEdit { .. } => true, _ => ? })
+    }
+}
+
+test "YAML: block style" {
+    let text = "# head\na: 1 # one\nb:\n    c: x\n    # inner\n    d:\n        - 1\n        - k: v\n          l: w\n"
+    assert edited(.Yaml, text, ["{\"a\":2,\"b\":{\"c\":\"x\",\"d\":[1,{\"k\":\"v\",\"l\":\"w\"}]}}"])? == text.replace("a: 1", "a: 2")
+    assert edited(.Yaml, text, ["{\"a\":1,\"b\":{\"c\":\"x\",\"d\":[1,{\"l\":\"w\"}]}}"])? == text.replace("- k: v\n          l: w", "- l: w")
+    assert edited(.Yaml, text, ["{\"a\":1,\"b\":{\"c\":\"x\",\"d\":[1,{\"k\":\"v\",\"l\":\"w\"},{\"m\":{\"n\":1}}]}}"])? == "$text        - m:\n              n: 1\n"
+    assert edited(.Yaml, text, ["{\"a\":1,\"b\":{\"c\":\"x\"}}"])? == "# head\na: 1 # one\nb:\n    c: x\n    # inner\n"
+    assert edited(.Yaml, text, ["{\"a\":1,\"b\":[]}"])? == "# head\na: 1 # one\nb: []\n"
+    assert edited(.Yaml, text, ["[1]"])? == "# head\n- 1\n"
+}
+
+test "YAML: texts that need quotes get them" {
+    for (value, want) in [("\"plain text\"", "plain text"), ("\"a: b\"", "\"a: b\""), ("\"1.0\"", "\"1.0\""), ("\"null\"", "\"null\""), ("\"no\"", "\"no\""), ("\"\"", "\"\""), ("\" x\"", "\" x\""), ("\"- x\"", "\"- x\""), ("\"#x\"", "\"#x\""), ("\"a #x\"", "\"a #x\""), ("\"a#x\"", "a#x"), ("\"0x10\"", "\"0x10\""), ("\"http://x/y?z=1\"", "http://x/y?z=1"), ("\"é\"", "é"), ("\"tab\\t\"", "\"tab\\t\""), ("\"*x\"", "\"*x\""), ("\"two\\nlines\"", "|-\n  two\n  lines"), ("null", "null"), ("1e400", "1E+400"), ("[1,[2,\"a, b\"]]", "\n  - 1\n  - - 2\n    - a, b")] {
+        let out = edited(.Yaml, "k: 5\n", ["{\"k\":$value}"])?
+        assert out == "k: $want\n".replace(": \n", ":\n")
+    }
+}
+
+test "YAML: several documents, flow style and markers" {
+    let text = "---\na: 1\n...\n---\nb: {c: [1, 2], d: \"x\"} # flow\n"
+    assert edited(.Yaml, text, ["{\"a\":1}", "{\"b\":{\"c\":[1],\"d\":\"x\"}}"])? == text.replace("[1, 2], d: \"x\"", "[1], d: x")
+    assert edited(.Yaml, text, ["{\"a\":3}", "{\"b\":{\"c\":[1,2],\"d\":\"x\"}}"])? == text.replace("a: 1", "a: 3")
+    assert edited(.Yaml, "--- 5\n", ["6"])? == "--- 6\n"
+}
+
+test "JSON: the style of a file" {
+    for (text, indent, tab) in [("{\"a\":1}", 0u32, false), ("{\n  \"a\": 1\n}", 2, false), ("[\n    1\n]", 4, false), ("{\r\n\t\"a\":1}", 1, true)] {
+        let s = style_of(std.bytes.of_str(text)) ?? Style { indent: 99 }
+        assert s.indent == indent && s.tab == tab
+    }
+    for text in ["", "{}", "[ ]", "5", "{\n\"a\":1}"] { assert style_of(std.bytes.of_str(text)).is_none() }
+}
+
+/// A small generator, so that a failure can be repeated from its seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % n
+}
+
+const WORDS_FOR_TESTS: [str; 14] = ["a", "b", "key", "a b", "x: y", "#no", "- d", "", "1.5", "true", "it's", "é", "say \"hi\"", "two\nlines\n"]
+
+fn Dice.value(mut d: Dice, mut h: Heap, depth: u32, nulls: bool) -> Val {
+    let kind = d.roll(if depth == 0 { 5 } else { 9 })
+    match kind {
+        0 => .Num { x: d.roll(100).to_f64() },
+        1 => .Bool { b: d.roll(2) == 0 },
+        2 => if nulls { Val.Null } else { Val.Num { x: 0.5 } },
+        3 | 4 => h.str(WORDS_FOR_TESTS[d.roll(14)]),
+        5 | 6 => { let out: Vec<Val> = []; for _ in 0..d.roll(5) { out.push(d.value(mut h, depth - 1, nulls)) }; h.array(out) },
+        _ => d.object(mut h, depth, nulls),
+    }
+}
+
+fn Dice.object(mut d: Dice, mut h: Heap, depth: u32, nulls: bool) -> Val {
+    let out = h.object()
+    for _ in 0..d.roll(5) { let k = h.str(WORDS_FOR_TESTS[d.roll(13)]); let v = d.value(mut h, depth - 1, nulls); out = h.set(out, k, v) }
+    out
+}
+
+/// `v` with some of its parts changed, added or taken away.
+fn Dice.mutate(mut d: Dice, mut h: Heap, v: Val, depth: u32, nulls: bool) -> Val {
+    if d.roll(6) == 0 { return d.value(mut h, depth, nulls) }
+    match v {
+        .Arr { .. } => {
+            let out: Vec<Val> = []
+            for x in h.items(v) { if d.roll(8) == 0 { continue }; if d.roll(8) == 0 { out.push(d.value(mut h, 1, nulls)) }; out.push(if d.roll(3) == 0 { d.mutate(mut h, x, depth, nulls) } else { x }) }
+            if d.roll(3) == 0 { out.push(d.value(mut h, 2, nulls)) }
+            h.array(out)
+        },
+        .Obj { .. } => {
+            let out = h.object()
+            for i in 0..h.len(v) { let (k, x) = h.entry(v, i); if d.roll(8) == 0 { continue }; let y = if d.roll(3) == 0 { d.mutate(mut h, x, depth, nulls) } else { x }; out = h.set(out, k, y) }
+            if d.roll(3) == 0 { let k = h.str("new"); let y = d.value(mut h, 2, nulls); out = h.set(out, k, y) }
+            out
+        },
+        _ => v,
+    }
+}
+
+/// What went wrong first, or nothing.
+fn random_edits(kind: Syntax, from: u64, count: u64) -> str fails { BadText, NoEdit } {
+    for seed in from..from + count {
+        let d = Dice { state: seed * 7919 + 1 }
+        let h = Heap.new()
+        let nulls = kind == Syntax.Yaml
+        let before = d.object(mut h, 3, nulls)
+        let after = d.mutate(mut h, before, 3, nulls)
+        if !(after is .Obj { .. }) { continue }
+        let empty = h.object()
+        let text = if nulls { h.new_text("{}\n", kind, [empty], [before])? } else { h.new_text("", kind, [empty], [before])? }
+        let first = h.documents(std.bytes.of_str(text), kind)?
+        if first.len() != 1 || !h.equal(first[0], before) { return "seed $seed wrote ${h.show(before)} as\n$text" }
+        let out = try { h.new_text(text, kind, first, [after])? } catch { NoEdit { why } => return "seed $seed: $why\n${h.show(before)}\n${h.show(after)}\n$text" }
+        let again = try { h.documents(std.bytes.of_str(out), kind)? } catch { BadText { why, line } => return "seed $seed, line $line: $why\n${h.show(before)}\n${h.show(after)}\n$text=====\n$out" }
+        if again.len() != 1 || !h.equal(again[0], after) { return "seed $seed\n${h.show(before)}\n${h.show(after)}\n$text=====\n$out" }
+    }
+    ""
+}
+
+test "YAML: random edits read back as asked" { assert random_edits(.Yaml, 0, 3000)? == "" }
+test "TOML: random edits read back as asked" { assert random_edits(.Toml, 0, 3000)? == "" }

@@ -1,0 +1,187 @@
+namespace bjq
+
+// `bjq -i`: runs the filter on a file and replaces the file with the result, all or nothing.
+
+/// The file as it was read. `real` is where its path leads.
+struct Loaded { path: str, real: str, bytes: std.bytes.Bytes, st: std.sys.Stat }
+
+fn disk(what: str, e: std.sys.IoError) -> Stopped { Stopped { why: "$what: ${e.kind.message()}", code: 5 } }
+
+fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified }
+
+fn load_target(path: str) -> Loaded needs { std.sys.Fs } fails { Stopped } {
+    let real = try { clear_path(path)? } catch {
+        Refusal.Fenced { why } => fail Stopped { why: "$path is off limits: $why", code: 3 },
+        Refusal.Missing { why } => fail Stopped { why: "Could not open $path: $why", code: 2 },
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { kind, .. } => fail Stopped { why: "Could not open $path: ${kind.message()}", code: 2 } }
+    if st.kind is .Symlink { fail Stopped { why: "$path is a symbolic link, which -i does not follow. Name the file itself", code: 3 } }
+    if !(st.kind is .File) { fail Stopped { why: "$path is not a regular file", code: 2 } }
+    let bytes = load(path)?
+    let now = try { std.sys.Fs.lstat(real)? } catch { e => fail disk("Could not read $path", e) }
+    if !same_file(now, st) { fail Stopped { why: "$path changed while it was read. Try again", code: 5 } }
+    Loaded { path: path.clone(), real, bytes: move bytes, st }
+}
+
+/// Nanoseconds to wait for another `bjq` in the same folder.
+const LOCK_WAIT: u64 = 10_000_000_000
+
+/// Holds the folder until the descriptor is closed, so that of two edits at once none is lost.
+fn lock_folder(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { Stopped } {
+    let fd = std.sys.Fs.open(dir, .Read) ?? return .None
+    let start = std.sys.Clock.now()
+    loop {
+        let kind = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch { std.sys.IoError { path: _, kind } => kind }
+        // Some network file systems have no locks. The check before the rename is still there.
+        if !(kind is .WouldBlock) { break }
+        if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { std.sys.Fs.close_quiet(move fd); fail Stopped { why: "another edit holds the folder for over 10 seconds", code: 5 } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Some(move fd)
+}
+
+/// Puts `new` in the place of the file: a complete temporary file beside it, then one rename.
+fn commit(f: Loaded, new: [u8]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let dir = std.path.parent(f.real) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(f.real)
+    let temp = "$dir/.bjq-$pid-$nonce.tmp"
+    try {
+        // Asking to write the file itself finds a missing permission that the rename would step over.
+        let probe = std.sys.Fs.open(f.real, .WriteOnlyNoFollow)?
+        std.sys.Fs.close_quiet(move probe)
+        // O_CREAT | O_EXCL: never an existing file and never a link.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        errdefer { std.sys.Fs.remove(temp) ?? () }
+        std.sys.Fs.write_all(fd, new)?
+        std.os.fchmod(fd.borrow().raw_fd(), (f.st.mode & 4095).to_u32())?
+        std.sys.Fs.sync(fd, .Stable)?
+        let held = lock_folder(dir)?
+        defer { if move held is .Some(lock) { std.sys.Fs.close_quiet(move lock) } }
+        if !same_file(std.sys.Fs.lstat(f.real)?, f.st) { fail Stopped { why: "${f.path} changed after it was read, so it stays as it is. Try again", code: 5 } }
+        std.sys.Fs.rename(temp, f.real)?
+    } catch {
+        std.sys.IoError { path: _, kind } => fail Stopped { why: "Could not write ${f.path}: ${kind.message()}", code: 5 },
+        std.os.Errno { code } => fail Stopped { why: "Could not keep the mode of ${f.path}: error $code", code: 5 },
+        _ => ?,
+    }
+    // The file is in place. A file system that cannot sync a folder does not undo that.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? ()
+}
+
+// ---- JSON ----
+
+/// The style in which a JSON file is written, by the first line end inside its first value. None when the value
+/// has nothing to tell.
+fn style_of(text: [u8]) -> Option<Style> {
+    let open: u64 = 0
+    skip_space(text, mut open)
+    if open >= text.len || (text[open] != '{' && text[open] != '[') { return .None }
+    let i = open + 1
+    while i < text.len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') { i += 1 }
+    if i < text.len && text[i] == '\n' {
+        let from = i + 1
+        let to = from
+        while to < text.len && (text[to] == ' ' || text[to] == '\t') { to += 1 }
+        if to == from { return .None }
+        return .Some(if text[from] == '\t' { Style { indent: 1, tab: true } } else { Style { indent: std.num.min((to - from).to_u32(), 8) } })
+    }
+    let h = Heap.new()
+    let end = open
+    let v = try { h.read_json(text, mut end, true)? } catch { BadJson { .. } => return .None }
+    if h.len(v) == 0 || std.bytes.find_byte(text, open, end, '\n') < end { return .None }
+    .Some(COMPACT)
+}
+
+fn Heap.render_json(h: Heap, f: Loaded, o: Options, many: bool) -> Vec<u8> {
+    let found = style_of(f.bytes) ?? (if many { COMPACT } else { Style {} })
+    let style = if o.style_set { o.style } else { Style { indent: found.indent, tab: found.tab, sort: o.style.sort, ascii: o.style.ascii } }
+    let out: Vec<u8> = []
+    let old = f.bytes.view_of()
+    let ends = old.len == 0 || old[old.len - 1] == '\n'
+    for i in 0..h.kept.len() {
+        h.write_json(h.kept[i], style, mut out)
+        if i + 1 < h.kept.len() || ends { out.push('\n') }
+    }
+    out
+}
+
+fn is_json_lines(path: str) -> bool { let p = std.text.ascii_lower_str(path); p.ends_with(".jsonl") || p.ends_with(".ndjson") }
+
+// ---- TOML and YAML ----
+
+fn Heap.documents(mut h: Heap, text: [u8], kind: Syntax) -> Vec<Val> fails { BadText } {
+    if kind == Syntax.Yaml { return h.read_yaml(text)? }
+    let v = h.read_toml(text)?
+    [v]
+}
+
+fn Heap.new_text(mut h: Heap, text: str, kind: Syntax, old: Vec<Val>, new: Vec<Val>) -> str fails { NoEdit } {
+    if kind == Syntax.Yaml { return h.edit_yaml(text, old, new)? }
+    if !(new[0] is .Obj { .. }) { fail NoEdit { why: "a TOML file is a table, and the result is not" } }
+    if h.len(new[0]) == 0 { return "" }
+    let changes = h.changes(old[0], new[0])
+    h.edit_toml(text, changes)?
+}
+
+fn Heap.render_text(mut h: Heap, f: Loaded, kind: Syntax) -> str fails { Stopped } {
+    let new = h.kept.clone()
+    let text = f.bytes.to_str() ?? fail Stopped { why: "${f.path} is not UTF-8 text", code: 5 }
+    let old = try { h.documents(f.bytes, kind)? } catch { BadText { why, line } => fail Stopped { why: "${f.path}, line $line: $why", code: 5 } }
+    if new.len() != old.len() { fail Stopped { why: "the filter gave ${new.len()} results for ${old.len()} documents, so ${f.path} stays as it is", code: 5 } }
+    let out = try { h.new_text(text, kind, old, new)? } catch { NoEdit { why } => fail Stopped { why: "Could not edit ${f.path}: $why. It stays as it is", code: 5 } }
+    // Read back, so that no misunderstanding of the text can reach the file.
+    let again = try { h.documents(std.bytes.of_str(out), kind)? } catch {
+        BadText { why, .. } => fail Stopped { why: "Could not edit ${f.path}: the new text would not be valid ($why). It stays as it is", code: 5 },
+    }
+    let same = again.len() == new.len()
+    for i in 0..std.num.min(again.len(), new.len()) { if !h.equal(again[i], new[i]) { same = false } }
+    if !same { fail Stopped { why: "Could not edit ${f.path} without a change to other parts, such as an anchor or a comment. It stays as it is", code: 5 } }
+    out
+}
+
+// ---- The command ----
+
+fn edit_one(path: str, o: Options, mut r: Runner, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc } fails { std.sys.IoError, Stopped } {
+    let f = load_target(path)?
+    let kind = if o.syntax == Syntax.Auto { syntax_of(path) } else { o.syntax }
+    if kind != Syntax.Json && (o.style_set || o.style.sort || o.style.ascii) { fail Stopped { why: "the flags for the output format are for JSON, and $path is not", code: 2 } }
+    h.kept.clear()
+    h.waiting.clear()
+    h.reset()
+    let before = std.mem.replace(mut r.s, Source.of_bytes(path, f.bytes, kind))
+    Source.close(move before)
+    r.keep = true
+    r.values = 0
+    r.go(o, mut h)?
+    // The message is out already.
+    if r.failed { fail Stopped { why: "", code: std.num.max(r.code, 5) } }
+    if r.stop { fail Stopped { why: "the filter stopped with halt, so $path stays as it is", code: 5 } }
+    if h.kept.is_empty() { fail Stopped { why: "the filter gave no result, so $path stays as it is", code: 5 } }
+    let many = r.values > 1 || is_json_lines(path)
+    if kind == Syntax.Json && !many && h.kept.len() > 1 { fail Stopped { why: "the filter gave ${h.kept.len()} results for one value, so $path stays as it is", code: 5 } }
+    let new = if kind == Syntax.Json { h.render_json(f, o, many) } else { std.bytes.of_str(h.render_text(f, kind)?) }
+    if h.full { fail Stopped { why: "$path is too large", code: 5 } }
+    if o.dry_run { std.sys.Stdio.write_out(new)?; return }
+    if std.bytes.eq(new, f.bytes) { return }
+    commit(f, new)?
+}
+
+/// `bjq -i FILTER FILE...`. Returns the exit status. The first failure ends the run: the files after it stay.
+pub fn edit(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let h = Heap.new()
+    let prog = try { prepare(o, mut h)? } catch { Stopped { why, code } => { complain(": $why"); return code } }
+    let r = Runner { m: Machine.new(move prog), s: Source.of_bytes("", "", .Json), p: Printer { style: o.style, raw: false, join: false, unbuffered: false } }
+    let failed: Option<std.sys.IoError> = .None
+    let status: u8 = 0
+    for path in o.files {
+        try { edit_one(path, o, mut r, mut h)? } catch {
+            Stopped { why, code } => { if !why.is_empty() { complain(": $why") }; status = code; break },
+            e => { failed = .Some(move e); break },
+        }
+    }
+    let Runner { s, .. } = move r
+    Source.close(move s)
+    if move failed is .Some(e) { fail move e }
+    status
+}

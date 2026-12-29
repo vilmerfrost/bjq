@@ -1,0 +1,56 @@
+namespace bjq
+
+fn echo(text: str) -> str fails { BadJson } {
+    let h = Heap.new()
+    let at: u64 = 0
+    let v = h.read_json(text, mut at, true)?
+    h.show(v)
+}
+
+test "json: what is read is written back" {
+    for t in ["null", "[]", "{}", "[1,2.5,-3,\"a\"]", "{\"a\":{\"b\":[true,false,null]}}", "1.0", "1.10", "100000000000000000000", "0.1", "-0", "0.00001", "\"\\u0000\\n\\u007f\\\\\"", "\"åäö€𝄞\""] {
+        assert echo(t)? == t
+    }
+    for (a, b) in [("1e2", "1E+2"), ("1e-5", "0.00001"), ("5e-324", "5E-324"), ("00012", "12"), ("1E-7", "1E-7"), ("nan", "null"), ("{\"a\":1,\"b\":2,\"a\":3}", "{\"a\":3,\"b\":2}"), ("\"\\ud834\\udd1e\\udd1e\"", "\"𝄞\u{FFFD}\""), ("[ 1 , 2 ]", "[1,2]"), ("0e10", "0E+10"), ("1.5e300", "1.5E+300")] {
+        assert echo(a)? == b
+    }
+}
+
+test "json: large objects find and replace repeated keys" {
+    let text = "{"
+    for i in 0..100 { text.push("\"k${i % 50}\":$i,") }
+    text.push("\"end\":0}")
+    let h = Heap.new()
+    let at: u64 = 0
+    let v = h.read_json(text, mut at, true)?
+    assert h.len(v) == 51
+    assert h.show(h.field(v, "k7") ?? .Null) == "57"
+}
+
+test "heap: old versions keep their values" {
+    let h = Heap.new()
+    let a = h.array([.Null])
+    let seen: Vec<Val> = [a]
+    for i in 0..40u32 { a = h.push(a, .Num { x: i.to_f64() }); seen.push(a) }
+    for i in 0..41u32 { a = h.put(a, i, .Bool { b: true }); seen.push(a) }
+    assert h.show(h.part(seen[3], 0, 4)) == "[null,0,1,2]"
+    assert h.show(seen[5]) == "[null,0,1,2,3,4]"
+    assert h.show(h.part(seen[43], 0, 4)) == "[true,true,true,2]"
+    assert h.show(h.part(a, 0, 3)) == "[true,true,true]"
+    assert h.show(seen[0]) == "[null]"
+    let o = h.object()
+    let mid = o
+    for i in 0..60u32 { let k = h.str("k${i % 30}"); o = h.set(o, k, .Num { x: i.to_f64() }); if i == 20 { mid = o } }
+    assert h.len(o) == 30
+    assert h.show(h.field(mid, "k3") ?? .Null) == "3"
+    assert h.show(h.field(o, "k3") ?? .Null) == "33"
+    assert h.field(mid, "k25").is_none()
+}
+
+test "numbers print as jq prints them" {
+    for (x, t) in [(1e17f64, "1e+17"), (1e15, "1000000000000000"), (12345678901234567000.0, "12345678901234567000"), (0.0001, "0.0001"), (0.00001, "1e-05"), (1.5, "1.5"), (-2.5e-7, "-2.5e-07"), (1e300, "1e+300"), (3.0, "3"), (123456.789, "123456.789")] {
+        let out: Vec<u8> = []
+        push_num(mut out, x)
+        assert std.text.from_utf8_lossy(out) == t
+    }
+}

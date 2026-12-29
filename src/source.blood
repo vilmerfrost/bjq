@@ -1,0 +1,193 @@
+namespace bjq
+
+// The inputs of a run, one value at a time. Only the part of a file that is being read is in memory, so a
+// stream of any length goes through in constant space.
+
+@derive(Copy, Eq)
+pub enum Syntax { Auto, Json, Toml, Yaml, Raw }
+
+/// What went wrong with an input. `fenced` files are secrets, `fatal` text ends the run.
+pub struct BadInput { why: str, fenced: bool = false, fatal: bool = false }
+
+pub linear struct Source {
+    files: Vec<str>, syntax: Syntax,
+    next_file: u64 = 0,
+    /// Set while standard input or a file is open.
+    open: bool = false, fd: Option<std.os.Fd> = .None, name: Option<str> = .None,
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, ended: bool = false,
+    /// Lines before `counted` in `buf`.
+    lines: u64 = 0, counted: u64 = 0,
+}
+
+/// Without files the input is standard input.
+pub fn Source.new(files: Vec<str>, syntax: Syntax) -> Source { Source { files: files.clone(), syntax } }
+
+/// An input that is in memory already.
+pub fn Source.of_bytes(name: str, data: [u8], syntax: Syntax) -> Source {
+    let s = Source { files: [name.clone()], syntax, next_file: 1, open: true, name: .Some(name.clone()), ended: true }
+    s.buf.push_bytes(data)
+    s
+}
+
+pub fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { fd, .. } = move s
+    if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
+}
+
+fn Source.close_file(mut s: Source) needs { std.sys.Fs } {
+    if std.mem.take(mut s.fd) is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    s.open = false
+}
+
+fn syntax_of(path: str) -> Syntax {
+    let p = std.text.ascii_lower_str(path)
+    if p.ends_with(".toml") { .Toml } else if p.ends_with(".yaml") || p.ends_with(".yml") { .Yaml } else { .Json }
+}
+
+/// Opens the next input. False when there is none.
+fn Source.advance(mut s: Source) -> bool needs { std.sys.Fs } fails { BadInput } {
+    if s.files.is_empty() {
+        if s.next_file > 0 { return false }
+        s.name = .None
+    } else {
+        if s.next_file >= s.files.len() { return false }
+        let path = s.files[s.next_file].clone()
+        s.next_file += 1
+        let fd = try { open_input(path)? } catch {
+            Refusal.Fenced { why } => fail BadInput { why: "$path is off limits: $why", fenced: true, fatal: true },
+            Refusal.Missing { why } => fail BadInput { why: "Could not open $path: $why" },
+        }
+        if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        s.name = .Some(path)
+    }
+    if s.files.is_empty() { s.next_file = 1 }
+    s.open = true
+    s.ended = false
+    s.buf.clear()
+    s.at = 0
+    s.lines = 0
+    s.counted = 0
+    true
+}
+
+/// Reads on until there are `want` unread bytes, or the end.
+fn Source.fill(mut s: Source, want: u64) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    s.count_lines()
+    if s.at > 0 { s.buf.consume(s.at); s.at = 0; s.counted = 0 }
+    try {
+        while !s.ended && s.buf.len() < want {
+            let n = match s.fd { .Some(f) => std.sys.Fs.read_some(f, mut s.buf)?, .None => std.sys.Stdio.read_in(mut s.buf)? }
+            if n == 0 { s.ended = true }
+        }
+    } catch { std.sys.IoError { path: _, kind } => { let name = s.title(); fail BadInput { why: "Could not read $name: ${kind.message()}", fatal: true } } }
+}
+
+pub fn Source.title(s: Source) -> str { if s.name is .Some(n) { n.clone() } else { "<stdin>" } }
+
+fn Source.count_lines(mut s: Source) {
+    let data = s.buf.view_of()
+    let at = s.counted
+    while at < s.at {
+        at = std.bytes.find_byte(data, at, s.at, '\n')
+        if at < s.at { s.lines += 1; at += 1 }
+    }
+    s.counted = s.at
+}
+
+/// The line that the reader is on, counted as jq does: with the line end after the value.
+pub fn Source.line(mut s: Source) -> u64 {
+    if !s.open { return s.lines }
+    s.count_lines()
+    if s.at < s.buf.len() && s.buf.view_of()[s.at] == '\n' { s.lines + 1 } else { s.lines }
+}
+
+/// The next value, or none at the end of the last input.
+pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    loop {
+        if h.waiting.len() > 0 { let i = h.waiting.len() - 1; let v = h.waiting[i]; h.waiting.truncate(i); return .Some(v) }
+        if !s.open { if !s.advance()? { return .None } }
+        let kind = if s.syntax == Syntax.Auto { syntax_of(s.title()) } else { s.syntax }
+        let found = match kind { .Raw => s.read_line(mut h)?, .Toml | .Yaml => { s.read_document(kind, mut h)?; Option<Val>.None }, _ => s.read_value(mut h)? }
+        if found is .Some(_) { return found }
+        s.count_lines()
+        s.close_file()
+    }
+}
+
+fn Source.read_value(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    let size: u64 = 1
+    loop {
+        skip_space(s.buf, mut s.at)
+        if s.at == 0 && s.lines == 0 && std.bytes.starts_with(s.buf, b"\xEF\xBB\xBF") { s.at = 3 }
+        if s.at < s.buf.len() && (s.ended || s.buf.len() - s.at >= size) {
+            let marks = (h.bytes.len(), h.slots.len(), h.nodes.len(), h.tabs.len())
+            let at = s.at
+            let (bad, more) = try { let v = h.read_json(s.buf, mut at, s.ended)?; s.at = at; return .Some(v) } catch {
+                BadJson { at: place, why, more } => { at = place; (why, more) },
+            }
+            h.bytes.truncate(marks.0)
+            h.slots.truncate(marks.1)
+            h.nodes.truncate(marks.2)
+            h.tabs.truncate(marks.3)
+            if !more || s.ended {
+                s.at = at
+                s.count_lines()
+                let data = s.buf.view_of()
+                let start = at
+                while start > 0 && data[start - 1] != '\n' { start -= 1 }
+                let place = if s.name is .Some(n) { " in $n" } else { "" }
+                fail BadInput { why: "$bad$place at line ${s.lines + 1}, column ${chars(data[start..at]) + 1}", fatal: true }
+            }
+            // A long value is read again only when its text has grown fourfold. A short one is tried at once, so that
+            // a slow stream gives each line as it comes.
+            let left = s.buf.len() - s.at
+            size = if left < 65536 { left + 1 } else { left * 4 }
+        } else if s.ended { return .None }
+        s.fill(std.num.max(size, 1))?
+    }
+}
+
+fn Source.read_line(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    let seen: u64 = 0
+    loop {
+        let data = s.buf.view_of()
+        let end = std.bytes.find_byte(data, s.at + seen, data.len, '\n')
+        if end < data.len || (s.ended && s.at < data.len) {
+            let v = h.str(std.bytes.of_str(std.text.from_utf8_lossy(data[s.at..end])))
+            s.at = std.num.min(end + 1, data.len)
+            return .Some(v)
+        }
+        if s.ended { return .None }
+        seen = data.len - s.at
+        s.fill(seen + 1)?
+    }
+}
+
+/// Reads the rest of the input as one text.
+pub fn Source.read_all(mut s: Source, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    loop {
+        if !s.open { if !s.advance()? { return } }
+        while !s.ended { s.fill(s.buf.len() + 1)? }
+        out.push_bytes(s.buf.view_of()[s.at..])
+        s.at = s.buf.len()
+        s.close_file()
+    }
+}
+
+/// TOML and YAML mean nothing before their end, so the whole file is read.
+fn Source.read_document(mut s: Source, kind: Syntax, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio } fails { BadInput } {
+    while !s.ended { s.fill(s.buf.len() + 1)? }
+    s.at = s.buf.len()
+    let all: Vec<Val> = try { if kind == Syntax.Toml { let v = h.read_toml(s.buf)?; let one: Vec<Val> = [v]; one } else { h.read_yaml(s.buf)? } } catch {
+        BadText { why, line } => { let name = s.title(); fail BadInput { why: "$name, line $line: $why", fatal: true } },
+    }
+    for back in 1..=all.len() { h.waiting.push(all[all.len() - back]) }
+}
+
+/// Whether the next reading may have to wait for someone to write to standard input.
+pub fn Source.is_dry(s: Source) -> bool {
+    if s.fd.is_some() || s.ended { return false }
+    let at = s.at
+    skip_space(s.buf, mut at)
+    std.bytes.find_byte(s.buf.view_of(), at, s.buf.len(), '\n') >= s.buf.len()
+}

@@ -1,0 +1,117 @@
+namespace bjq
+
+// TOML and YAML to the same values as JSON.
+
+pub struct BadText { why: str, line: u64 }
+
+pub fn Heap.read_toml(mut h: Heap, text: [u8]) -> Val fails { BadText } {
+    let doc = try { toml.parse_bytes(text)? } catch { toml.Error { line, msg, .. } => fail BadText { why: msg, line } }
+    h.from_toml(doc)
+}
+
+/// Dates stay text as they are written.
+fn Heap.from_toml(mut h: Heap, v: toml.Value) -> Val {
+    match v {
+        .Str { v: s } => h.str(s),
+        .Int { v: n } => {
+            let small = n < 1_000_000_000_000_000 && n > -1_000_000_000_000_000
+            if small { return .Num { x: n.to_f64() } }
+            h.number("$n") ?? .Null
+        },
+        .Float { v: x } => {
+            // A whole float keeps its point: 1.0 is not 1 to who reads it.
+            if x.is_finite() && x.trunc() == x && x.abs() < PLAIN { return h.number("${x.to_i64()}.0") ?? .Num { x } }
+            .Num { x }
+        },
+        .Bool { v: b } => .Bool { b },
+        .DateTime { raw, .. } => h.str(raw),
+        .Array { items } => { let out: Vec<Val> = []; for x in items { out.push(h.from_toml(x)) }; h.array(out) },
+        .Table { entries } => {
+            let mark = h.tmp.len()
+            for e in entries { let k = h.str(e.key); h.tmp.push(k); let x = h.from_toml(e.value); h.tmp.push(x) }
+            h.object_from_tmp(mark)
+        },
+    }
+}
+
+/// Every document of the text.
+pub fn Heap.read_yaml(mut h: Heap, text: [u8]) -> Vec<Val> fails { BadText } {
+    let doc = try { yaml.parse_all_bytes(text)? } catch { yaml.Error { line, msg, .. } => fail BadText { why: msg, line } }
+    let out: Vec<Val> = []
+    for i in 0..doc.doc_count() {
+        let left = EXPANSIONS
+        out.push(match doc.doc_root(i) { .Some(id) => h.from_yaml(doc, id, 0, mut left)?, .None => .Null })
+    }
+    out
+}
+
+/// Nodes that one document may grow to through its aliases.
+const EXPANSIONS: u64 = 5_000_000
+
+fn Heap.from_yaml(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId, depth: u32, mut left: u64) -> Val fails { BadText } {
+    if left == 0 || depth > 1000 { fail BadText { why: "the aliases expand to too much", line: 0 } }
+    left -= 1
+    match doc.kind(at) {
+        .Alias => {
+            let .Some(target) = doc.resolve(at) else { fail BadText { why: "unknown anchor ${std.text.from_utf8_lossy(doc.alias_name(at) ?? "")}", line: 0 } }
+            h.from_yaml(doc, target, depth + 1, mut left)?
+        },
+        .Seq => {
+            let out: Vec<Val> = []
+            let next = doc.first_child(at)
+            while next is .Some(c) { let id = c; out.push(h.from_yaml(doc, id, depth + 1, mut left)?); next = doc.next_child(at, id) }
+            h.array(out)
+        },
+        .Map => h.from_yaml_map(doc, at, depth, mut left)?,
+        .Scalar => h.from_yaml_scalar(doc, at),
+        .Doc => match doc.first_child(at) { .Some(c) => h.from_yaml(doc, c, depth + 1, mut left)?, .None => .Null },
+    }
+}
+
+fn Heap.from_yaml_map(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId, depth: u32, mut left: u64) -> Val fails { BadText } {
+    let mark = h.tmp.len()
+    let merged: Vec<Val> = []
+    let next = doc.first_child(at)
+    while next is .Some(k) {
+        let key = k
+        let .Some(value) = doc.next_child(at, key) else { break }
+        let v = h.from_yaml(doc, value, depth + 1, mut left)?
+        let plain = doc.kind(key) is .Scalar
+        if plain && doc.scalar_style(key) is .Plain && std.bytes.eq(doc.as_bytes(key), "<<") {
+            if v is .Arr { .. } { for x in h.items(v) { merged.push(x) } } else { merged.push(v) }
+        } else {
+            // Keys are text in JSON, so `8080:` and `true:` become "8080" and "true".
+            let name = if plain { h.str(doc.as_bytes(key)) } else { let x = h.from_yaml(doc, key, depth + 1, mut left)?; h.to_text(x) }
+            h.tmp.push(name)
+            h.tmp.push(v)
+        }
+        next = doc.next_child(at, value)
+    }
+    let own = h.object_from_tmp(mark)
+    if merged.is_empty() { return own }
+    // What the map says itself wins over `<<`, and an earlier source over a later one.
+    let out = h.object()
+    for back in 1..=merged.len() {
+        let from = merged[merged.len() - back]
+        if from is .Obj { .. } { for i in 0..h.len(from) { let (k, v) = h.entry(from, i); out = h.set(out, k, v) } }
+    }
+    for i in 0..h.len(own) { let (k, v) = h.entry(own, i); out = h.set(out, k, v) }
+    out
+}
+
+fn Heap.from_yaml_scalar(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId) -> Val {
+    if doc.is_null(at) { return .Null }
+    if doc.as_bool(at) is .Some(b) { return .Bool { b } }
+    let text = doc.as_bytes(at)
+    let number = doc.as_f64(at)
+    if number is .Some(x) {
+        // Decimal text goes through the reader for JSON, which keeps 3.10 apart from 3.1.
+        if text.len > 0 && (is_digit(text[0]) || ((text[0] == '-' || text[0] == '+') && text.len > 1 && is_digit(text[1]))) && !(text.len > 1 && (text[1] | 32) >= 'a' && (text[1] | 32) != 'e') {
+            if h.number(text) is .Some(v) { return v }
+        }
+        return .Num { x }
+    }
+    // Hexadecimal and octal.
+    if doc.as_i64(at) is .Some(n) { return .Num { x: n.to_f64() } }
+    h.str(text)
+}

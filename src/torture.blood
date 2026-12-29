@@ -1,0 +1,707 @@
+namespace bjq
+
+// The checks behind `torture-check --all`. They run this very binary in temporary folders and look at what it
+// prints, how it exits and what it leaves on disk.
+
+/// One check: a folder of its own, the binary, and what went wrong first.
+struct Case { exe: str, jq: str, dir: str, wrong: str = "", note: str = "" }
+
+fn Case.expect(mut c: Case, ok: bool, what: str) { if !ok && c.wrong == "" { c.wrong = what.clone() } }
+
+fn Case.put(c: Case, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${c.dir}/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+fn Case.see(c: Case, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read("${c.dir}/$name")?) }
+
+fn brief_text(s: str) -> str { let b = std.bytes.of_str(s); std.json.encode(if b.len() > 300 { "${piece(b, 0, 300)}..." } else { s.clone() }) }
+
+fn Case.same(mut c: Case, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = c.see(name)?
+    c.expect(now == text, "$name holds ${brief_text(now)}, not ${brief_text(text)}")
+    // No temporary file may outlive a call.
+    for e in std.sys.Fs.list(c.dir)? { c.expect(!e.name.starts_with(".bjq-"), "${e.name} was left behind") }
+}
+
+struct Ran { code: u8, out: str, err: str }
+
+/// Runs a program in the folder of the check, with `input` as its standard input.
+fn Case.command(c: Case, argv: Vec<str>, input: str, env: Vec<str>) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all_args = argv.clone()
+    if input != "" {
+        std.sys.Fs.write_atomic("${c.dir}/.input", input)?
+        all_args = ["/bin/sh", "-c", "exec \"$$@\" < .input", "sh"]
+        for a in argv { all_args.push(a.clone()) }
+    }
+    let cmd = std.sys.argv_command(all_args)
+    cmd.cwd = c.dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let all: Vec<str> = ["PATH=/usr/bin:/bin", "TORTURE=yes"]
+    for e in env { all.push(e.clone()) }
+    cmd.env = .Some(all)
+    cmd.timeout_ns = 60_000_000_000
+    let o = std.sys.Process.run_status(cmd)?
+    Ran { code: if o.status is .Code { code } { code } else { 255 }, out: o.stdout.clone(), err: o.stderr.clone() }
+}
+
+fn Case.bjq(c: Case, args: Vec<str>, input: str) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [c.exe.clone()]
+    for a in args { argv.push(a.clone()) }
+    c.command(argv, input, ["BLOODTOOLS_TELEMETRY=0"])?
+}
+
+/// Runs a shell script in which `$0` is this binary.
+fn Case.shell(c: Case, script: str) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.command(["/bin/bash", "-c", script.clone(), c.exe.clone()], "", ["BLOODTOOLS_TELEMETRY=0"])?
+}
+
+/// Runs and wants exactly this output with exit 0.
+fn Case.gives(mut c: Case, args: Vec<str>, input: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = c.bjq(args, input)?
+    c.expect(r.code == 0 && r.out == out, "bjq ${std.text.join(args, " ")} gave ${r.code} ${brief_text("${r.out}${r.err}")}, not ${brief_text(out)}")
+}
+
+/// Runs and wants this exit status, with `word` in the message.
+fn Case.refuses(mut c: Case, code: u8, word: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = c.bjq(args, "")?
+    c.expect(r.code == code && r.err.contains(word), "bjq ${std.text.join(args, " ")} gave ${r.code} ${brief_text("${r.out}${r.err}")}, not $code with ${brief_text(word)}")
+}
+
+// ---- Parity with jq ----
+
+fn field_text(v: std.json.Value, name: str) -> str { (v.get(name) ?? .Null).as_str() ?? "" }
+
+/// Runs the recorded cases of a group with `exe`, or those of every group.
+fn parity(mut c: Case, exe: str, group: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let docs = std.json.Value.parse(DOCS) ?? .Null
+    let count: u64 = 0
+    for line in PARITY.lines() {
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line) ?? .Null
+        if group != "" && field_text(v, "g") != group { continue }
+        count += 1
+        let argv: Vec<str> = [exe.clone()]
+        if (v.get("a") ?? .Null) is .List { items } { for i in 0..items.len() { argv.push(items[i].as_str() ?? "") } }
+        let input = if field_text(v, "d") != "" { field_text(docs, field_text(v, "d")) } else { field_text(v, "i") }
+        let r = c.command(argv, input, ["BLOODTOOLS_TELEMETRY=0"])?
+        let code = ((v.get("c") ?? .Null).as_u64() ?? 99).to_u8()
+        let out = field_text(v, "o")
+        c.expect(r.code == code && r.out == out, "$line\n     gave ${r.code} ${brief_text(r.out)} ${brief_text(r.err)}")
+    }
+    c.expect(count >= 5, "only $count cases in group $group")
+    c.note = "$count cases"
+}
+
+fn live_parity(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if c.jq == "" { c.note = "no jq on this machine, so only the record was used"; return }
+    let jq = c.jq.clone()
+    let version = c.command([jq.clone(), "--version"], "", [])?.out.trim()
+    if !version.starts_with("jq-1.7") && !version.starts_with("jq-1.8") { c.note = "$version is not 1.7 or 1.8, so only the record was used"; return }
+    parity(mut c, jq, "")?
+    c.note = "$version prints the same ${c.note}"
+}
+
+// ---- Input ----
+
+fn from_files(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("f.jq", "# a comment\ndef twice: . * 2;\n.a | twice\n")?
+    c.put("a.json", "{\"a\": 21}\n")?
+    c.put("b.json", "{\"a\": 4}\n{\"a\": 5}\n")?
+    c.gives(["-f", "f.jq", "a.json", "b.json"], "", "42\n8\n10\n")?
+    c.gives(["-c", "-n", "--slurpfile", "s", "b.json", "--rawfile", "r", "a.json", "[$$s, $$r]"], "", "[[{\"a\":4},{\"a\":5}],\"{\\\"a\\\": 21}\\n\"]\n")?
+    c.gives(["input_filename, input_line_number", "a.json"], "", "\"a.json\"\n1\n")?
+    c.gives(["-n", "$$ENV.TORTURE, env.TORTURE"], "", "\"yes\"\n\"yes\"\n")?
+    c.gives([".a", "-"], "{\"a\": 1}", "1\n")?
+    c.gives([], "[1]", "[\n  1\n]\n")?
+    let r = c.bjq([".a", "a.json", "gone.json", "b.json"], "")?
+    c.expect(r.code == 2 && r.out == "21\n4\n5\n" && r.err.contains("Could not open gone.json"), "a missing file gave ${r.code} ${brief_text("${r.out}${r.err}")}")
+}
+
+fn lines_10k(from: u64, n: u64) -> str {
+    let out = ""
+    for i in from..from + n { out.push("{\"id\":$i,\"name\":\"user $i\",\"ok\":${i % 2 == 0},\"tags\":[\"a\",\"b\"],\"n\":{\"x\":${i % 10}}}\n") }
+    out
+}
+
+fn stream(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = lines_10k(0, 10_000)
+    c.put("big.jsonl", text)?
+    let ids = ""
+    for i in 0..10_000u64 { ids.push("$i\n") }
+    c.gives([".id", "big.jsonl"], "", ids)?
+    c.gives([".id"], text, ids)?
+    c.gives(["-c", ".", "big.jsonl"], "", text)?
+    c.gives(["-n", "reduce inputs as $$l (0; . + $$l.n.x)", "big.jsonl"], "", "45000\n")?
+    c.gives(["-s", "map(select(.ok)) | length", "big.jsonl"], "", "5000\n")?
+}
+
+/// Twenty times the lines must not take more memory.
+fn flat_memory(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = ""
+    for _ in 0..20 { text.push(lines_10k(0, 10_000)) }
+    c.put("small.jsonl", lines_10k(0, 1000))?
+    c.put("large.jsonl", text)?
+    for name in ["small.jsonl", "large.jsonl"] {
+        // Linux counts the memory of the parent in the peak of its child, so a small shell stands in between.
+        let script = "\"$$0\" 'select(.id == 77) | .name' $name; true"
+        let _ = c.command(["/bin/sh", "-c", script, c.exe.clone()], "", ["BLOODTOOLS_TELEMETRY_FILE=${c.dir}/log"])?
+    }
+    let rows = c.see("log")?.lines()
+    c.expect(rows.len() == 2, "${rows.len()} records")
+    if c.wrong != "" { return }
+    let small = ((std.json.Value.parse(rows[0]) ?? .Null).get("rss_kb") ?? .Null).as_u64() ?? 0
+    let large = ((std.json.Value.parse(rows[1]) ?? .Null).get("rss_kb") ?? .Null).as_u64() ?? 0
+    c.expect(small > 0 && large < small + 1024 && large < 4096, "1,000 lines took $small KiB and 200,000 lines $large KiB")
+    c.note = "200,000 lines in $large KiB"
+}
+
+fn slow_writer(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // The second line comes only when the first result is there.
+    let r = c.shell("{ echo '{\"a\":1}'; for i in $$(seq 200); do [ -e seen ] && break; sleep 0.05; done; [ -e seen ] && echo '{\"a\":2}'; } | \"$$0\" .a | { read x; touch seen; echo \"$$x\"; cat; }")?
+    c.expect(r.out == "1\n2\n", "a slow stream gave ${brief_text(r.out)}")
+}
+
+fn large_values(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // One value over many reads, with sizes around the places where the reader changes its step.
+    for n in [900u64, 1500, 3000, 20_000] {
+        let text = "["
+        for i in 0..n { if i > 0 { text.push(", ") }; text.push("{\"id\": $i, \"text\": \"some words and a number $i\"}") }
+        text.push("]")
+        c.put("big.json", text)?
+        c.gives(["length, .[-1].id", "big.json"], "", "$n\n${n - 1}\n")?
+        c.gives(["length"], text, "$n\n")?
+        let cut = piece(std.bytes.of_str(text), 0, text.len() - 1)
+        let r = c.bjq(["length"], cut)?
+        c.expect(r.code == 5 && r.out == "" && r.err.contains("Unfinished JSON term"), "a file cut short gave ${r.code} ${brief_text("${r.out}${r.err}")}")
+    }
+    let word = "é".repeat(100_000)
+    c.gives(["length"], "\"$word\"", "100000\n")?
+}
+
+fn bad_input(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (text, word) in [("{\"a\":1,}", "line 1"), ("[1 2]", "line 1"), ("{\"a\"\n1}", "line 2"), ("nope", "Invalid numeric literal"), ("\"\\x\"", "Invalid escape"), ("[1,2", "Unfinished"), ("}", "line 1"), ("\"\\ud800\"", "surrogate")] {
+        let r = c.bjq(["."], text)?
+        c.expect(r.code == 5 && r.out == "" && r.err.contains(word), "${brief_text(text)} gave ${r.code} ${brief_text("${r.out}${r.err}")}")
+    }
+    let r = c.bjq(["-c", "."], "[1]\n[2]\n[3")?
+    c.expect(r.code == 5 && r.out == "[1]\n[2]\n", "values before an error: ${r.code} ${brief_text(r.out)}")
+    let open = "[".repeat(10_001)
+    let deep = c.bjq(["-c", "."], open)?
+    c.expect(deep.code == 5 && deep.err.contains("depth"), "deep nesting gave ${deep.code} ${brief_text(deep.err)}")
+}
+
+const PYPROJECT: str = r###"# Project settings
+[project]
+name = "demo"            # the name
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27",  # client
+    "pydantic>=2",
+]
+authors = [{ name = "Ana", email = "ana@example.com" }]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = []
+
+# Two overrides
+[[tool.mypy.overrides]]
+module = "a.*"
+strict = true
+
+[[tool.mypy.overrides]]
+module = "b.*"
+ratio = 1.0
+since = 2024-01-02T03:04:05Z
+"###
+
+const WORKFLOW: str = r###"# CI workflow
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+vars: &shared
+  PY: 3.10
+  DEBUG: "false"
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}   # both systems
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      # First the code
+      - uses: actions/checkout@v4
+      - name: Run
+        run: |
+          make build
+          make test
+      - uses: actions/cache@v4
+        with:
+          path: build
+          key: 'k'
+  lint:
+    runs-on: ubuntu-latest
+    vars:
+      <<: *shared
+    steps: []
+"###
+
+fn toml_input(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("pyproject.toml", PYPROJECT)?
+    c.gives(["-r", ".project | .name, .version, .dependencies[0], .authors[0].name", "pyproject.toml"], "", "demo\n0.1.0\nhttpx>=0.27\nAna\n")?
+    c.gives(["-c", ".tool.mypy.overrides[1], (.tool.mypy.overrides | map(.module))", "pyproject.toml"], "", "{\"module\":\"b.*\",\"ratio\":1.0,\"since\":\"2024-01-02T03:04:05Z\"}\n[\"a.*\",\"b.*\"]\n")?
+    c.gives([".project[\"optional-dependencies\"].dev | join(\" \")", "pyproject.toml"], "", "\"pytest ruff\"\n")?
+    c.gives(["--toml", "-c", "."], "a.b = 0x10\nc = [1, [2]]\nd = 1979-05-27\nbig = 9007199254740993\n", "{\"a\":{\"b\":16},\"c\":[1,[2]],\"d\":\"1979-05-27\",\"big\":9007199254740993}\n")?
+    let r = c.bjq(["--toml", "."], "a = 1\nb =\n")?
+    c.expect(r.code == 5 && r.err.contains("line 2"), "bad TOML gave ${r.code} ${brief_text(r.err)}")
+}
+
+fn yaml_input(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("ci.yml", WORKFLOW)?
+    c.gives(["-r", ".jobs.test.steps[1].run, .jobs.test[\"runs-on\"], (.jobs | keys | join(\",\"))", "ci.yml"], "", "make build\nmake test\n\n$${{ matrix.os }}\nlint,test\n")?
+    c.gives(["-c", ".on, .jobs.lint.vars, .jobs.test.strategy.matrix.os", "ci.yml"], "", "{\"push\":{\"branches\":[\"main\"]},\"pull_request\":null}\n{\"PY\":3.10,\"DEBUG\":\"false\"}\n[\"ubuntu-latest\",\"macos-latest\"]\n")?
+    c.gives(["--yaml", "-c", "."], "a: 1\n---\n- x\n- y: ~\n---\n{b: [true, 0x1F, 1e3, .5, no]}\n", "{\"a\":1}\n[\"x\",{\"y\":null}]\n{\"b\":[true,31,1E+3,0.5,\"no\"]}\n")?
+    c.gives(["--yaml", "-c", "."], "8080: a\ntrue: b\ntext: >\n  one\n  two\n\nlist:\n- 'it''s'\n- \"\\u00e9\"\n", "{\"8080\":\"a\",\"true\":\"b\",\"text\":\"one two\\n\",\"list\":[\"it's\",\"é\"]}\n")?
+    let r = c.bjq(["--yaml", "."], "a: [1\nb: 2\n")?
+    c.expect(r.code == 5 && r.err.contains("line"), "bad YAML gave ${r.code} ${brief_text(r.err)}")
+}
+
+fn formats(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("conf", "a = 1\n")?
+    c.put("UP.TOML", "a = 2\n")?
+    c.put("x.yaml", "a: 3\n")?
+    c.put("x.json", "{\"a\": 4}\n")?
+    c.gives([".a", "--toml", "conf"], "", "1\n")?
+    c.gives([".a", "UP.TOML", "x.yaml", "x.json"], "", "2\n3\n4\n")?
+    c.put("odd.yaml", "{\"a\": 5}\n{\"a\": 6}\n")?
+    c.gives([".a", "--json", "odd.yaml"], "", "5\n6\n")?
+    c.refuses(2, "only one of", ["--toml", "--yaml", ".a", "conf"])?
+}
+
+// ---- Editing ----
+
+const POLICY: str = "{\n    \"pinned_models\": [\n        \"a\"\n    ],\n    \"limit\": 1.0,\n    \"note\": \"å\"\n}\n"
+
+fn edit_json(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("policy.json", POLICY)?
+    c.gives(["-i", ".pinned_models += [\"gpt-6.1-sol\"]", "policy.json"], "", "")?
+    c.same("policy.json", POLICY.replace("\"a\"\n", "\"a\",\n        \"gpt-6.1-sol\"\n"))?
+    c.gives(["-i", "del(.pinned_models)", "policy.json"], "", "")?
+    c.same("policy.json", "{\n    \"limit\": 1.0,\n    \"note\": \"å\"\n}\n")?
+    for (before, after) in [("{\"a\":1}", "{\"a\":2}"), ("{\n\t\"a\": 1\n}\n", "{\n\t\"a\": 2\n}\n"), ("{\n  \"a\": 1\n}", "{\n  \"a\": 2\n}"), ("{}\n", "{\n  \"a\": 2\n}\n")] {
+        c.put("s.json", before)?
+        c.gives(["-i", ".a = 2", "s.json"], "", "")?
+        c.same("s.json", after)?
+    }
+    c.gives(["-i", "-S", "--tab", "{b: 1, a: 2}", "s.json"], "", "")?
+    c.same("s.json", "{\n\t\"a\": 2,\n\t\"b\": 1\n}\n")?
+    c.gives(["-i", "--arg", "v", "x", ".a = $$v", "s.json", "policy.json"], "", "")?
+    c.same("policy.json", "{\n    \"limit\": 1.0,\n    \"note\": \"å\",\n    \"a\": \"x\"\n}\n")?
+}
+
+fn edit_modes(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (mode, bits) in [("755", 493u32), ("600", 384), ("664", 436)] {
+        c.put("m.json", "{\"a\":1}\n")?
+        let _ = c.command(["/bin/chmod", mode.clone(), "m.json"], "", [])?
+        let r = c.shell("umask 077; \"$$0\" -i '.a = 2' m.json")?
+        let now = (std.sys.Fs.lstat("${c.dir}/m.json")?.mode & 4095).to_u32()
+        c.expect(r.code == 0 && now == bits, "mode $mode became $now ${r.err}")
+        c.same("m.json", "{\"a\":2}\n")?
+    }
+    // Root may write everything, so there is nothing to refuse then.
+    if c.command(["/usr/bin/id", "-u"], "", [])?.out == "0\n" { return }
+    let _ = c.command(["/bin/chmod", "444", "m.json"], "", [])?
+    c.refuses(5, "Could not write m.json", ["-i", ".a = 3", "m.json"])?
+    c.same("m.json", "{\"a\":2}\n")?
+    c.put("shut/m.json", "{\"a\":1}\n")?
+    let _ = c.command(["/bin/chmod", "555", "shut"], "", [])?
+    c.refuses(5, "Could not write shut/m.json", ["-i", ".a = 3", "shut/m.json"])?
+    let _ = c.command(["/bin/chmod", "755", "shut"], "", [])?
+    c.same("shut/m.json", "{\"a\":1}\n")?
+}
+
+fn edit_dry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("p.json", POLICY)?
+    c.put("p.toml", PYPROJECT)?
+    c.put("p.yml", WORKFLOW)?
+    let before = std.sys.Fs.lstat("${c.dir}/p.json")?
+    c.gives(["-i", "--dry-run", ".limit = 2", "p.json"], "", POLICY.replace("1.0", "2"))?
+    c.gives(["--dry-run", ".limit = 2", "p.json"], "", POLICY.replace("1.0", "2"))?
+    c.gives(["--dry-run", ".project.name = \"new\"", "p.toml"], "", PYPROJECT.replace("\"demo\" ", "\"new\" "))?
+    c.gives(["--dry-run", ".name = \"new\"", "p.yml"], "", WORKFLOW.replace("name: ci\n", "name: new\n"))?
+    c.same("p.json", POLICY)?
+    c.same("p.toml", PYPROJECT)?
+    c.same("p.yml", WORKFLOW)?
+    let after = std.sys.Fs.lstat("${c.dir}/p.json")?
+    c.expect(before.file_id() == after.file_id() && before.modified == after.modified, "a dry run touched the file")
+}
+
+fn edit_refusals(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("p.json", POLICY)?
+    c.refuses(3, "the filter ends too early", ["-i", ".a = ", "p.json"])?
+    c.refuses(3, "nosuch/0 is not defined", ["-i", "nosuch", "p.json"])?
+    c.refuses(5, "cannot be added", ["-i", ".note + 1", "p.json"])?
+    c.refuses(5, "no result", ["-i", "empty", "p.json"])?
+    c.refuses(5, "3 results", ["-i", ".[]", "p.json"])?
+    c.refuses(5, "halt", ["-i", "halt", "p.json"])?
+    c.refuses(2, "Could not open gone.json", ["-i", ".", "gone.json"])?
+    c.refuses(2, "not a regular file", ["-i", ".", "."])?
+    c.refuses(2, "need a file", ["-i", "."])?
+    c.refuses(2, "--slurp does not go with", ["-i", "-s", ".", "p.json"])?
+    c.same("p.json", POLICY)?
+    c.put("bad.json", "{\"a\": 1,}\n")?
+    c.refuses(5, "bad.json", ["-i", ".a = 2", "bad.json"])?
+    c.same("bad.json", "{\"a\": 1,}\n")?
+    // The first failure ends the run.
+    c.refuses(5, "bad.json", ["-i", ".limit = 2", "bad.json", "p.json"])?
+    c.same("p.json", POLICY)?
+}
+
+fn edit_lines(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("l.jsonl", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n")?
+    c.gives(["-i", "select(.a != 2) | .b = .a * 2", "l.jsonl"], "", "")?
+    c.same("l.jsonl", "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":6}\n")?
+    c.refuses(5, "cannot be added", ["-i", "if .a == 3 then .a + \"x\" else . end", "l.jsonl"])?
+    c.same("l.jsonl", "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":6}\n")?
+    c.put("one.jsonl", "{\"a\":[1,2]}\n")?
+    c.gives(["-i", ".a[] | {a: .}", "one.jsonl"], "", "")?
+    c.same("one.jsonl", "{\"a\":1}\n{\"a\":2}\n")?
+}
+
+fn edit_toml_text(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("p.toml", PYPROJECT)?
+    c.gives(["-i", ".project.version = \"0.2.0\" | .project.dependencies += [\"rich\"] | .tool.ruff[\"line-length\"] = 120", "p.toml"], "", "")?
+    let want = PYPROJECT.replace("0.1.0", "0.2.0").replace("    \"pydantic>=2\",\n", "    \"pydantic>=2\",\n    \"rich\",\n").replace("= 100", "= 120")
+    c.same("p.toml", want)?
+    c.gives(["-i", "del(.project.dependencies[0]) | del(.tool.ruff.lint.ignore) | .tool.ruff.lint.select += [\"I\"] | .project.dependencies = [\"attrs\"] + .project.dependencies", "p.toml"], "", "")?
+    want = want.replace("    \"httpx>=0.27\",  # client\n", "    \"attrs\",\n").replace("ignore = []\n", "").replace("[\"E\", \"F\"]", "[\"E\", \"F\", \"I\"]")
+    let now = c.see("p.toml")?
+    c.expect(now.contains("\"attrs\"") && !now.contains("httpx") && now.contains("[\"E\", \"F\", \"I\"]") && !now.contains("ignore"), "the arrays became ${brief_text(now)}")
+    c.gives(["-i", ".tool.mypy.overrides += [{module: \"c.*\"}] | .tool.black = {fast: true}", "p.toml"], "", "")?
+    c.gives(["-c", ".tool.mypy.overrides[2], .tool.black, .tool.mypy.overrides[1].since", "p.toml"], "", "{\"module\":\"c.*\"}\n{\"fast\":true}\n\"2024-01-02T03:04:05Z\"\n")?
+    now = c.see("p.toml")?
+    for word in ["# Project settings", "# the name", "# Two overrides", "[[tool.mypy.overrides]]\nmodule = \"c.*\"", "[tool.black]\nfast = true", "since = 2024-01-02T03:04:05Z"] { c.expect(now.contains(word), "${brief_text(word)} is not in ${brief_text(now)}") }
+    c.refuses(5, "TOML has no null", ["-i", ".project.name = null", "p.toml"])?
+    c.refuses(5, "is a table", ["-i", "[.]", "p.toml"])?
+    c.refuses(2, "for JSON", ["-i", "--tab", ".", "p.toml"])?
+    c.same("p.toml", now)?
+}
+
+fn edit_yaml_text(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("ci.yml", WORKFLOW)?
+    c.gives(["-i", ".name = \"build: all\" | .on.push.branches += [\"dev\"] | .jobs.test[\"runs-on\"] = \"ubuntu-24.04\" | .jobs.test.steps[2].with.key = \"it is\"", "ci.yml"], "", "")?
+    let want = WORKFLOW.replace("name: ci\n", "name: \"build: all\"\n").replace("[main]", "[main, dev]").replace("$${{ matrix.os }}", "ubuntu-24.04").replace("'k'", "'it is'")
+    c.same("ci.yml", want)?
+    c.gives(["-i", ".jobs.test.steps |= (.[1].run += \"make lint\\n\" | . + [{name: \"Done\", run: \"echo ok\"}] | del(.[0]))", "ci.yml"], "", "")?
+    want = want.replace("      - uses: actions/checkout@v4\n", "").replace("          make test\n", "          make test\n          make lint\n").replace("          key: 'it is'\n", "          key: 'it is'\n      - name: Done\n        run: echo ok\n")
+    c.same("ci.yml", want)?
+    c.gives(["-i", ".jobs.docs = {\"runs-on\": \"x\", steps: [{uses: \"a\"}, {run: \"b\", with: {n: [1, \"2\"]}}]} | del(.jobs.test.strategy) | .on.pull_request = {types: []}", "ci.yml"], "", "")?
+    let now = c.see("ci.yml")?
+    c.expect(now.ends_with("    steps: []\n  docs:\n    runs-on: x\n    steps:\n      - uses: a\n      - run: b\n        with:\n          n:\n            - 1\n            - \"2\"\n"), "a new job is written as ${brief_text(now)}")
+    c.expect(now.contains("  pull_request:\n    types: []\n") && !now.contains("strategy") && now.contains("# both systems") && now.contains("# First the code"), "the rest is ${brief_text(now)}")
+    c.gives(["-i", ".jobs.lint.vars.PY = 4", "ci.yml"], "", "")?
+    c.gives(["-c", ".jobs.lint.vars, .vars", "ci.yml"], "", "{\"PY\":4,\"DEBUG\":\"false\"}\n{\"PY\":3.10,\"DEBUG\":\"false\"}\n")?
+}
+
+fn edit_yaml_more(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("ci.yml", WORKFLOW)?
+    // Another part of the file uses the value through an alias, so it cannot change alone.
+    c.refuses(5, "stays as it is", ["-i", ".vars.DEBUG = \"true\"", "ci.yml"])?
+    c.refuses(5, "stays as it is", ["-i", "del(.jobs.lint.vars.PY)", "ci.yml"])?
+    c.refuses(5, "2 results for 1 documents", ["-i", "., .", "ci.yml"])?
+    c.same("ci.yml", WORKFLOW)?
+    let cases: [(str, str, str); 12] = [
+        ("a: 1\nb:\n- x\n- y\n", ".b += [\"z\"]", "a: 1\nb:\n- x\n- y\n- z\n"),
+        ("a: 1\n---\nb: 2 # two\n", "if .b then .b = 3 else . end", "a: 1\n---\nb: 3 # two\n"),
+        ("a: \"1\"\n", ".a = \"yes\"", "a: \"yes\"\n"),
+        ("a: b\r\nc: d\r\n", ".c = \"e\"", "a: b\r\nc: e\r\n"),
+        ("- a: 1\n  b: 2\n- c: 3\n", "del(.[0].a)", "- b: 2\n- c: 3\n"),
+        ("a: {x: 1, y: 2}\n", ".a.x = 5", "a: {x: 5, y: 2}\n"),
+        ("a:\n  b: 1\n\n# last\nc: 2\n", ".a.d = null", "a:\n  b: 1\n  d: null\n\n# last\nc: 2\n"),
+        ("a: 1\n", ".v = \"1.10\" | .d = \"2024-01-01\" | .t = \"on\" | .u = \"a b/c\"", "a: 1\nv: \"1.10\"\nd: \"2024-01-01\"\nt: \"on\"\nu: a b/c\n"),
+        ("- 1\n- 2\n- 3\n", "map(select(. != 2))", "- 1\n- 3\n"),
+        ("a: b\n", "{}", "{}\n"),
+        ("\"k 1\": x\n'k''2': y\n", ".\"k 1\" = \"z\" | .\"k'2\" = 1", "\"k 1\": z\n'k''2': 1\n"),
+        ("a: |\n  # not a comment\n  text\nb: 1\n", ".b = 2", "a: |\n  # not a comment\n  text\nb: 2\n"),
+    ]
+    for (before, filter, after) in cases {
+        c.put("y.yaml", before)?
+        c.gives(["-i", filter.clone(), "y.yaml"], "", "")?
+        c.same("y.yaml", after)?
+    }
+}
+
+fn writers(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("n.json", "{\"n\":0,\"pad\":\"${"x".repeat(20_000)}\"}\n")?
+    // Readers must never see half a file, and a writer that lost a race has to say so: every exit 0 counts.
+    let r = c.shell("for w in 1 2 3 4; do (for i in $$(seq 25); do \"$$0\" -i '.n += 1' n.json 2>/dev/null && echo x; done) & done > done.txt; for i in $$(seq 60); do \"$$0\" -e '.pad | length == 20000' n.json >/dev/null || echo bad; done; wait")?
+    c.expect(r.out == "", "a reader saw ${brief_text("${r.out}${r.err}")}")
+    let edits = c.see("done.txt")?.lines().len()
+    let n = c.bjq([".n", "n.json"], "")?.out.trim().parse_u64() ?? 0
+    c.expect(n > 0 && n == edits, "$edits edits counted to $n")
+    for e in std.sys.Fs.list(c.dir)? { c.expect(!e.name.starts_with(".bjq-"), "${e.name} was left behind") }
+}
+
+// ---- Safety ----
+
+fn links(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("real.json", "{\"a\":1}\n")?
+    let _ = c.command(["/bin/ln", "-s", "real.json", "link.json"], "", [])?
+    c.gives([".a", "link.json"], "", "1\n")?
+    c.refuses(3, "symbolic link", ["-i", ".a = 2", "link.json"])?
+    c.refuses(3, "symbolic link", ["--dry-run", ".a = 2", "link.json"])?
+    c.same("real.json", "{\"a\":1}\n")?
+    c.expect(std.sys.Fs.lstat("${c.dir}/link.json")?.kind is .Symlink, "the link is gone")
+}
+
+fn secrets(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = "{\"a\":\"SECRET\"}\n"
+    c.put("ok.json", "{\"a\":1}\n")?
+    for name in [".env", ".env.local", "tls/server.key", "tls/server.pem"] {
+        c.put(name, text)?
+        let _ = c.command(["/bin/ln", "-sf", name.clone(), "plain.json"], "", [])?
+        for path in [name.clone(), "${c.dir}/$name", "./$name", "plain.json"] {
+            let runs: Vec<Vec<str>> = [
+                [".", path.clone()], ["-n", "input", path.clone()], ["-n", "try input catch \"caught\"", path.clone()], ["-s", ".", path.clone()], ["-R", ".", path.clone()],
+                ["-i", ".a = 1", path.clone()], ["--dry-run", ".a = 1", path.clone()], ["schema", path.clone()],
+                ["-n", "--slurpfile", "x", path.clone(), "$$x"], ["-n", "--rawfile", "x", path.clone(), "$$x"], ["-n", "-f", path.clone()],
+            ]
+            for args in runs {
+                let r = c.bjq(args, "")?
+                c.expect(r.code == 3 && r.err.contains("off limits"), "bjq ${std.text.join(args, " ")} gave ${r.code} ${brief_text("${r.out}${r.err}")}")
+                c.expect(!r.err.contains("SECRET") && !r.out.contains("SECRET"), "bjq ${std.text.join(args, " ")} shows the secret")
+            }
+        }
+        c.expect(c.see(name)? == text, "$name changed")
+    }
+    // What comes before a refused file is still answered.
+    let r = c.bjq([".a", "ok.json", ".env"], "")?
+    c.expect(r.code == 3 && r.out == "1\n", "a later secret gave ${r.code} ${brief_text(r.out)}")
+}
+
+fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.json", "1\n")?
+    c.refuses(2, "unknown flag --colour", ["--colour", "."])?
+    c.refuses(2, "unknown flag -x", ["-x", "."])?
+    c.refuses(2, "unknown flag -q in -rq", ["-rq", "."])?
+    c.refuses(2, "unknown flag --slurp for bjq schema", ["schema", "--slurp", "a.json"])?
+    c.refuses(2, "unknown flag --fast for bjq torture-check", ["torture-check", "--all", "--fast"])?
+    c.refuses(2, "torture-check needs --all", ["torture-check"])?
+    c.refuses(2, "--arg needs a name", ["--arg", "a"])?
+    c.refuses(2, "invalid JSON text passed to --argjson a", ["--argjson", "a", "{", "."])?
+    c.refuses(2, "--indent needs a number from 0 to 7, not 9", ["--indent", "9", "."])?
+    c.refuses(2, "schema needs one file", ["schema"])?
+    c.refuses(2, "Could not open none.jq", ["-f", "none.jq"])?
+    c.gives(["-n", "--", "-1"], "", "-1\n")?
+    c.gives(["-n", "-1"], "", "-1\n")?
+    let help = c.bjq(["--help"], "")?
+    c.expect(help.code == 0 && help.out == HELP, "the help")
+    for flag in ["--raw-output", "--compact-output", "--exit-status", "--null-input", "--slurp", "--sort-keys", "--arg ", "--argjson", "--from-file", "--tab", "--in-place", "--dry-run", "--max-depth"] { c.expect(help.out.contains(flag), "the help does not name $flag") }
+    c.gives(["--version"], "", "bjq-$VERSION\n")?
+}
+
+fn messages(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.json", "{\"a\": [1]}\n")?
+    c.refuses(5, "bjq: error (at a.json:1): Cannot index array with string (\"b\")", [".a.b", "a.json"])?
+    c.refuses(5, "bjq: error (at <unknown>) (not a string): {\"code\":7}", ["-n", "{code: 7} | error"])?
+    c.refuses(3, "unexpected ']' at line 2, column 4\n    .b ]\n       ^", [".a |\n.b ]", "a.json"])?
+    c.refuses(3, "$$x is not defined", ["$$x", "a.json"])?
+    c.refuses(7, "bye", ["-n", "\"bye\\n\" | halt_error(7)"])?
+    let r = c.bjq(["-c", "debug | .a[0] | stderr"], "{\"a\": [1]}")?
+    c.expect(r.code == 0 && r.out == "1\n" && r.err == "[\"DEBUG:\",{\"a\":[1]}]\n1", "debug gave ${brief_text("${r.out}${r.err}")}")
+}
+
+// ---- The rest ----
+
+/// A schema in one line and under the limit.
+fn Case.shape(mut c: Case, args: Vec<str>, input: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["schema"]
+    for a in args { all.push(a.clone()) }
+    c.gives(all, input, "$out\n")?
+}
+
+fn schema_json(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let users = ""
+    for i in 0..420u64 { if i > 0 { users.push(",") }; users.push("{\"id\":$i,\"name\":\"n$i\",\"active\":${i % 3 == 0}}") }
+    c.put("a.json", "{\"users\":[$users],\"meta\":{\"next\":null}}")?
+    c.shape(["a.json"], "", "{users: [{id: int, name: str, active: bool} (len=420)], meta: {next: null}}")?
+    c.shape(["-"], "{\"n\":{\"next\":null},\"x\":1}\n{\"n\":{\"next\":\"a\"},\"x\":1.5,\"y\":[]}\n{\"n\":{\"next\":\"b\"},\"x\":\"s\",\"y\":[1,\"a\",null]}", "{n: {next: str?}, x: num|str, y?: [int|str|null (len=0..3)]} (values=3)")?
+    c.put("l.jsonl", lines_10k(0, 10_000))?
+    c.shape(["l.jsonl"], "", "{id: int, name: str, ok: bool, tags: [str (len=2)], n: {x: int}} (values=10000)")?
+    c.shape(["l.jsonl", "--max-depth", "1"], "", "{id: int, name: str, ok: bool, tags: [... (len=2)], n: {... 1 keys}} (values=10000)")?
+    c.shape(["--json", "-"], "{\"a\":[1,null]}", "{\"values\":1,\"schema\":{\"type\":\"object\",\"keys\":1,\"fields\":{\"a\":{\"type\":\"array\",\"len\":[2,2],\"items\":{\"type\":[\"null\",\"int\"]}}}}}")?
+    c.shape(["-"], "", "(no values)")?
+    c.shape(["-"], "[[], {}, \"odd key\"]", "[str|[]|{} (len=3)]")?
+}
+
+fn schema_other(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("p.toml", PYPROJECT)?
+    c.put("ci.yml", WORKFLOW)?
+    c.shape(["p.toml"], "", "{project: {name: str, version: str, requires-python: str, dependencies: [str (len=2)], authors: [{name: str, email: str} (len=1)], optional-dependencies: {dev: [str (len=2)]}}, tool: {ruff: {line-length: int, lint: {select: [str (len=2)], ignore: []}}, mypy: {overrides: [{module: str, strict?: bool, ratio?: float, since?: str} (len=2)]}}}")?
+    c.shape(["ci.yml", "--max-depth", "2"], "", "{name: str, on: {push: {... 1 keys}, pull_request: null}, vars: {PY: float, DEBUG: str}, jobs: {test: {... 3 keys}, lint: {... 3 keys}}}")?
+}
+
+fn schema_large(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // Keys that are data, and more fields than fit.
+    let ids = ""
+    for i in 0..500u64 { if i > 0 { ids.push(",") }; ids.push("\"id-$i\":{\"n\":$i,\"s\":\"x\"}") }
+    c.shape(["-"], "{\"rows\":{$ids}}", "{rows: {<key>: {n: int, s: str} (keys=500)}}")?
+    let wide = "{"
+    for i in 0..60u64 { if i > 0 { wide.push(",") }; wide.push("\"some_column_name_$i\":{\"value\":${if i % 2 == 0 { "1" } else { "\"a\"" }},\"inner\":{\"deep\":[{\"deeper\":${if i % 3 == 0 { "[1]" } else { "null" }}}]}}") }
+    wide.push(",\"last\":1}")
+    let r = c.bjq(["schema", "-"], wide)?
+    c.expect(r.code == 0 && tokens(std.bytes.of_str(r.out)) < 150 && r.out.len() < 600 && r.out.contains("more"), "a wide object gave ${brief_text(r.out)}")
+}
+
+fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.json", "{\"a\":1}\n")?
+    let log = "BLOODTOOLS_TELEMETRY_FILE=${c.dir}/log.jsonl"
+    let runs: Vec<(str, Vec<str>)> = [
+        ("query", [".a", "a.json"]), ("schema", ["schema", "a.json"]), ("edit", ["-i", ".private_word = 2", "a.json"]), ("help", ["--help"]),
+        ("version", ["--version"]), ("query", ["--private-word"]), ("query", [".private_word | error", "a.json"]),
+    ]
+    let seen: Vec<Ran> = []
+    for (_, args) in runs {
+        let argv: Vec<str> = [c.exe.clone()]
+        for a in args { argv.push(a.clone()) }
+        seen.push(c.command(argv, "", [log.clone()])?)
+    }
+    let lines = c.see("log.jsonl")?.lines()
+    c.expect(lines.len() == runs.len(), "${lines.len()} records for ${runs.len()} calls")
+    if c.wrong != "" { return }
+    for i in 0..runs.len() {
+        let v = std.json.Value.parse(lines[i]) ?? .Null
+        let bytes = seen[i].out.len()
+        c.expect(field_text(v, "tool") == "bjq" && field_text(v, "cmd") == runs[i].0 && !lines[i].contains("private"), "the names in ${lines[i]}")
+        c.expect((v.get("exit") ?? .Null).as_u64() == Option.Some(seen[i].code.to_u64()) && (v.get("out_bytes") ?? .Null).as_u64() == Option.Some(bytes), "the numbers in ${lines[i]}")
+        for key in ["project", "us", "rss_kb", "est_tokens"] { c.expect(!((v.get(key) ?? .Null) is .Null), "$key is not in ${lines[i]}") }
+    }
+    // Switched off: the same answers and no record.
+    c.put("a.json", "{\"a\":1}\n")?
+    for i in 0..runs.len() {
+        let argv: Vec<str> = [c.exe.clone()]
+        for a in runs[i].1 { argv.push(a.clone()) }
+        let r = c.command(argv, "", [log.clone(), "BLOODTOOLS_TELEMETRY=0"])?
+        c.expect(r.code == seen[i].code && r.out == seen[i].out && r.err == seen[i].err, "${runs[i].0} answers otherwise without telemetry")
+    }
+    c.expect(c.see("log.jsonl")?.lines().len() == runs.len(), "a record in spite of BLOODTOOLS_TELEMETRY=0")
+}
+
+fn closed_pipe(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = c.shell("\"$$0\" -n 'range(10000000)' | head -n 2; echo \"$${PIPESTATUS[0]}\"")?
+    c.expect(r.out == "0\n1\n141\n" && r.err == "", "head gave ${brief_text("${r.out}${r.err}")}")
+}
+
+/// Long runs over one input: the machine has to give memory back and must not pile up frames.
+fn long_runs(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.gives(["-n", "reduce range(1000000) as $$i (0; . + $$i)"], "", "499999500000\n")?
+    c.gives(["-n", "def f: if . >= 1000000 then . else . + 1 | f end; 0 | f"], "", "1000000\n")?
+    c.gives(["-n", "last(range(2000000) | \"\\(.) and some text to fill the heap\") | length"], "", "38\n")?
+    c.gives(["-n", "reduce range(300000) as $$i ([]; . + [$$i]) | length"], "", "300000\n")?
+    c.gives(["-n", "reduce range(200000) as $$i ({}; .[\"k\\($$i % 1000)\"] += $$i) | (length, .k7)"], "", "1000\n19901400\n")?
+    c.gives(["-n", "[range(100000)] | (map(. * 2) | add), (sort_by(-.) | .[0]), (.[] |= . + 1 | .[-1])"], "", "9999900000\n99999\n100000\n")?
+    c.gives(["-n", "[limit(5; repeat(1))] | length"], "", "5\n")?
+}
+
+const CHECKS: [str; 38] = [
+    "jq parity: real-world filters", "jq parity: flags", "jq parity: values and escapes", "jq parity: core", "jq parity: control flow", "jq parity: text",
+    "jq parity: regular expressions", "jq parity: numbers", "jq parity: lists", "jq parity: paths", "jq parity: updates", "jq parity: dates",
+    "jq on this machine agrees with the record", "filters, variables and values from files", "10,000 lines of JSONL", "memory stays flat", "a slow stream is answered line by line",
+    "values larger than a read", "malformed input", "TOML queries", "YAML queries", "format detection and flags", "edit JSON, style kept", "edit keeps modes and permissions",
+    "dry run leaves the disk alone", "failed edits leave the file alone", "edit JSONL", "edit TOML, comments kept", "edit YAML, comments kept", "edit YAML, odd cases",
+    "readers and writers at once", "symbolic links", "secrets", "usage errors", "messages and exit status", "schema of JSON and JSONL", "schema of TOML and YAML", "schema of large files",
+]
+
+const MORE: [str; 3] = ["telemetry on and off", "closed pipe", "long runs over one input"]
+
+const GROUPS: [str; 12] = ["real", "flags", "values", "core", "control", "text", "regex", "numbers", "lists", "paths", "updates", "dates"]
+
+fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if i < GROUPS.len() { let exe = c.exe.clone(); parity(mut c, exe, GROUPS[i])?; return }
+    match i {
+        12 => live_parity(mut c)?, 13 => from_files(mut c)?, 14 => stream(mut c)?, 15 => flat_memory(mut c)?, 16 => slow_writer(mut c)?,
+        17 => large_values(mut c)?, 18 => bad_input(mut c)?, 19 => toml_input(mut c)?, 20 => yaml_input(mut c)?, 21 => formats(mut c)?,
+        22 => edit_json(mut c)?, 23 => edit_modes(mut c)?, 24 => edit_dry(mut c)?, 25 => edit_refusals(mut c)?, 26 => edit_lines(mut c)?,
+        27 => edit_toml_text(mut c)?, 28 => edit_yaml_text(mut c)?, 29 => edit_yaml_more(mut c)?, 30 => writers(mut c)?, 31 => links(mut c)?,
+        32 => secrets(mut c)?, 33 => usage_errors(mut c)?, 34 => messages(mut c)?, 35 => schema_json(mut c)?, 36 => schema_other(mut c)?,
+        37 => schema_large(mut c)?, 38 => telemetry(mut c)?, 39 => closed_pipe(mut c)?, _ => long_runs(mut c)?,
+    }
+}
+
+/// The median of cold processes in microseconds, with `jq` beside it when there is one.
+fn speed(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("one.json", "{\"name\":\"web\",\"version\":\"1.2.3\",\"tags\":[\"a\",\"b\"]}\n")?
+    c.put("big.jsonl", lines_10k(0, 10_000))?
+    let note = ""
+    for (what, file, runs) in [("one field", "one.json", 41u64), ("10,000 lines", "big.jsonl", 9)] {
+        if note != "" { note.push("; ") }
+        note.push("$what:")
+        for exe in [c.exe.clone(), c.jq.clone()] {
+            if exe == "" { continue }
+            let all: Vec<u64> = []
+            for _ in 0..runs {
+                let a = std.perf.now_ns()
+                let _ = c.command([exe.clone(), ".name", file.clone()], "", ["BLOODTOOLS_TELEMETRY=0"])?
+                all.push(std.perf.now_ns() - a)
+            }
+            all.sort()
+            note.push(" ${if exe == c.jq { "jq" } else { "bjq" }} ${all[runs / 2] / 1000} us")
+        }
+    }
+    c.note = note
+}
+
+fn find_jq() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let path = "$dir/jq"
+        if dir.starts_with("/") && std.sys.Fs.exists(path)? { return path }
+    }
+    ""
+}
+
+@derive(std.Json)
+struct SuiteJson { ok: bool, passed: u64, total: u64, failed: Vec<str>, speed: str }
+
+/// `bjq torture-check --all`. Exit 0 when every check passes, else 1.
+pub fn torture(json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let jq = find_jq()?
+    let failed: Vec<str> = []
+    let total = CHECKS.len() + MORE.len()
+    let last = ""
+    for i in 0..=total {
+        let tmp = std.r#test.TempDir.with_prefix("bjq")?
+        defer std.r#test.TempDir.close(move tmp)?
+        // Paths are compared as they resolve, and a temporary folder may lie behind a link.
+        let c = Case { exe: exe.clone(), jq: jq.clone(), dir: std.sys.Fs.resolve(tmp.path())? }
+        let name = if i < CHECKS.len() { CHECKS[i] } else if i < total { MORE[i - CHECKS.len()] } else { "speed" }
+        try { if i < total { run_check(i, mut c)? } else { speed(mut c)?; last = c.note.clone() } } catch {
+            std.sys.IoError { path, kind } => c.expect(false, "${kind.message()} at $path"),
+        }
+        if c.wrong != "" { failed.push("$name: ${c.wrong}") }
+        if json { continue }
+        let line = "${if c.wrong == "" { "ok  " } else { "FAIL" }} ${if i < total { "${i + 1} " } else { "" }}$name"
+        if c.note != "" { line.push(" (${c.note})") }
+        if c.wrong != "" { line.push("\n     ${c.wrong}") }
+        line.push("\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    }
+    let ok = failed.is_empty()
+    let passed = if ok { total } else { total - std.num.min(failed.len(), total) }
+    std.sys.Stdio.write_out(std.bytes.of_str(if json { "${std.json.encode(SuiteJson { ok, passed, total, failed, speed: last })}\n" } else { "$passed/$total checks passed\n" }))?
+    if ok { 0 } else { 1 }
+}

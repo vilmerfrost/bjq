@@ -1,0 +1,91 @@
+namespace bjq
+
+fn refusal(args: Vec<str>) -> str { try { let _ = parse_args(args)?; "" } catch { Usage { why } => why } }
+
+test "command line: flags alone, in bundles and with values" {
+    let o = parse_args(["-rcS", "--arg", "a", "1", ".x", "f.json", "--argjson", "b", "[1]", "-e", "g.json"])?
+    assert o.command == Command.Query && o.raw && o.status && o.style.sort && o.style.indent == 0
+    assert (o.filter ?? "") == ".x" && std.text.join(o.files, " ") == "f.json g.json"
+    assert o.named.len() == 2 && o.named[0].name == "a" && o.named[1].how == NamedHow.Json
+    let p = parse_args(["-f", "x.jq", "a", "--", "-b"])?
+    assert (p.filter_file ?? "") == "x.jq" && p.filter.is_none() && std.text.join(p.files, " ") == "a -b"
+    let q = parse_args(["-n", ".", "--args", "a", "b"])?
+    assert q.positional.len() == 2 && q.files.is_empty()
+    assert (parse_args(["-1"])?.filter ?? "") == "-1" && (parse_args(["-(.a)"])?.filter ?? "") == "-(.a)"
+}
+
+test "command line: commands" {
+    assert parse_args(["-i", ".", "f"])?.command == Command.Edit
+    assert parse_args(["--dry-run", ".", "f"])?.command == Command.Edit
+    let s = parse_args(["schema", "f", "--max-depth", "2", "--json"])?
+    assert s.command == Command.Schema && s.max_depth == 2 && s.json && s.syntax == Syntax.Auto
+    assert parse_args(["schema", "-"])?.files.is_empty()
+    assert parse_args(["torture-check", "--all"])?.command == Command.Torture
+    assert parse_args([".", "-h"])?.command == Command.Help && parse_args(["-V"])?.command == Command.Version
+    assert parse_args(["--json", "."])?.syntax == Syntax.Json
+}
+
+test "command line: refusals name the flag" {
+    for (args, want) in [("--nope", "unknown flag --nope"), ("-rZ .", "unknown flag -Z in -rZ"), ("-Z", "unknown flag -Z"), ("schema -r f", "unknown flag --raw-output for bjq schema"), ("--max-depth 2 .", "unknown flag --max-depth"), ("--indent 8", "--indent needs a number from 0 to 7, not 8"), ("-i . -s f", "--slurp does not go with --in-place"), ("-i .", "--in-place and --dry-run need a file to edit"), ("schema a b", "schema needs one file, or - for standard input"), ("--toml --yaml", "only one of --json, --toml and --yaml can be used"), ("-R --toml", "--raw-input reads plain text, so it does not go with --json, --toml or --yaml")] {
+        let list: Vec<str> = []
+        for w in args.split(" ") { list.push(w.clone()) }
+        assert refusal(list) == want
+    }
+}
+
+fn shape_of(texts: Vec<str>, depth: u32) -> str fails { BadJson } {
+    let h = Heap.new()
+    let s = Shapes {}
+    let root = s.new_one()
+    for t in texts { let at: u64 = 0; let v = h.read_json(std.bytes.of_str(t), mut at, true)?; s.see(root, v, mut h) }
+    s.find_maps(root)
+    s.text(root, depth, "")
+}
+
+test "schema: kinds, optional keys and unions" {
+    assert shape_of(["{\"a\":1,\"b\":\"x\"}", "{\"a\":2.5,\"c\":null}"], 6)? == "{a: num, b?: str, c?: null}"
+    assert shape_of(["[1,2]", "[]", "null"], 6)? == "[int (len=0..2)]?"
+    assert shape_of(["[{\"a\":[]},{\"a\":[[true]]}]"], 6)? == "[{a: [[bool (len=1)] (len=0..1)]} (len=2)]"
+    assert shape_of(["{\"a b\":{\"c\":1}}"], 1)? == "{\"a b\": {... 1 keys}}"
+}
+
+test "schema: keys that are data become one line, records do not" {
+    let ids = "{"
+    let record = "{"
+    for i in 0..20u64 {
+        if i > 0 { ids.push(","); record.push(",") }
+        ids.push("\"u$i\":{\"n\":$i}")
+        record.push("\"field$i\":$i")
+    }
+    assert shape_of(["$ids}"], 6)? == "{<key>: {n: int} (keys=20)}"
+    assert shape_of(["$record}", "$record}"], 6)?.starts_with("{field0: int, field1: int")
+}
+
+test "TOML and YAML become the values of JSON" {
+    let h = Heap.new()
+    let t = h.read_toml(std.bytes.of_str("a = 1.0\nb = 0xff\n[c]\nd = 2024-01-02\n[[e]]\nf = inf\n[[e]]\n"))?
+    assert h.show(t) == "{\"a\":1.0,\"b\":255,\"c\":{\"d\":\"2024-01-02\"},\"e\":[{\"f\":1.7976931348623157e+308},{}]}"
+    let all = h.read_yaml(std.bytes.of_str("a: &x {p: 1}\nb:\n  <<: *x\n  q: *x\nc: 3.10\n---\n- ~\n- 0o17\n"))?
+    assert all.len() == 2 && h.show(all[0]) == "{\"a\":{\"p\":1},\"b\":{\"p\":1,\"q\":{\"p\":1}},\"c\":3.10}" && h.show(all[1]) == "[null,15]"
+    assert (try { let _ = h.read_yaml(std.bytes.of_str("a: *nope\n"))?; false } catch { BadText { .. } => true })
+}
+
+test "input: values cross the edges of the buffer" {
+    provide { std.sys.Host } {
+        let text = ""
+        for i in 0..3000u64 { text.push("{\"i\": $i, \"s\": \"é\"}\n\n") }
+        let h = Heap.new()
+        let s = Source.of_bytes("x.json", std.bytes.of_str(text), .Auto)
+        let n: u64 = 0
+        loop {
+            let next = try { s.read(mut h)? } catch { BadInput { .. } => .None }
+            let .Some(v) = next else { break }
+            assert h.show(h.field(v, "i") ?? .Null) == "$n"
+            n += 1
+            assert s.line() == n * 2 - 1
+            h.reset()
+        }
+        Source.close(move s)
+        assert n == 3000
+    }
+}

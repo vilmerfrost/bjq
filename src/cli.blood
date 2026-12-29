@@ -1,0 +1,211 @@
+namespace bjq
+
+// The command line. An unknown flag is named, never ignored.
+
+pub const VERSION: str = "1.0.0"
+
+@derive(Copy, Eq)
+pub enum Command { Query, Edit, Schema, Torture, Help, Version }
+
+pub struct Usage { why: str }
+
+@derive(Copy, Eq)
+pub enum NamedHow { Text, Json, FileText, FileJson }
+
+/// A variable from the command line. `text` is its value, or the file that holds it.
+pub struct Named { name: str, text: str, how: NamedHow }
+
+pub struct Options {
+    command: Command = .Query,
+    filter: Option<str> = .None, filter_file: Option<str> = .None, files: Vec<str> = [],
+    raw: bool = false, join: bool = false, status: bool = false, no_input: bool = false, slurp: bool = false,
+    unbuffered: bool = false, raw_input: bool = false,
+    in_place: bool = false, dry_run: bool = false,
+    json: bool = false, all: bool = false,
+    style: Style = Style {}, style_set: bool = false, syntax: Syntax = .Auto,
+    named: Vec<Named> = [], positional: Vec<Named> = [],
+    max_depth: u32 = 6,
+}
+
+struct ArgReader { args: Vec<str>, at: u64 = 0, o: Options = Options {}, rest: NamedHow = .FileText, plain: Vec<str> = [] }
+
+fn ArgReader.take(mut r: ArgReader, flag: str, what: str) -> str fails { Usage } {
+    if r.at >= r.args.len() { fail Usage { why: "$flag needs $what" } }
+    r.at += 1
+    r.args[r.at - 1].clone()
+}
+
+fn whole(flag: str, text: str, most: u32) -> u32 fails { Usage } {
+    let n = try { text.parse_u64()? } catch { _ => fail Usage { why: "$flag needs a number from 0 to $most, not $text" } }
+    if n > most.to_u64() { fail Usage { why: "$flag needs a number from 0 to $most, not $text" } }
+    n.to_u32()
+}
+
+fn ArgReader.syntax(mut r: ArgReader, s: Syntax) fails { Usage } {
+    if r.o.syntax != Syntax.Auto && r.o.syntax != s { fail Usage { why: "only one of --json, --toml and --yaml can be used" } }
+    r.o.syntax = s
+}
+
+fn ArgReader.named(mut r: ArgReader, flag: str, how: NamedHow, what: str) fails { Usage } {
+    let name = r.take(flag, "a name and $what")?
+    let text = r.take(flag, "a name and $what")?
+    r.o.named.push(Named { name, text, how })
+}
+
+fn ArgReader.style(mut r: ArgReader, s: Style) { r.o.style = Style { indent: s.indent, tab: s.tab, ..r.o.style }; r.o.style_set = true }
+
+fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
+    if r.o.command == Command.Schema && flag != "--max-depth" && flag != "--json" && flag != "--toml" && flag != "--yaml" && flag != "--help" {
+        fail Usage { why: "unknown flag $flag for bjq schema" }
+    }
+    match flag {
+        "--raw-output" => r.o.raw = true,
+        "--join-output" => { r.o.raw = true; r.o.join = true },
+        "--compact-output" => r.style(COMPACT),
+        "--tab" => r.style(Style { indent: 1, tab: true }),
+        "--indent" => { let t = r.take(flag, "a number of spaces")?; let n = whole(flag, t, 7)?; r.style(Style { indent: n }) },
+        "--sort-keys" => r.o.style.sort = true,
+        "--ascii-output" => r.o.style.ascii = true,
+        "--monochrome-output" => (),
+        "--unbuffered" => r.o.unbuffered = true,
+        "--exit-status" => r.o.status = true,
+        "--null-input" => r.o.no_input = true,
+        "--slurp" => r.o.slurp = true,
+        "--raw-input" => r.o.raw_input = true,
+        "--arg" => r.named(flag, .Text, "a text")?,
+        "--argjson" => r.named(flag, .Json, "a JSON text")?,
+        "--rawfile" => r.named(flag, .FileText, "a file")?,
+        "--slurpfile" => r.named(flag, .FileJson, "a file")?,
+        "--args" => r.rest = .Text,
+        "--jsonargs" => r.rest = .Json,
+        "--from-file" => r.o.filter_file = .Some(r.take(flag, "a file")?),
+        "--in-place" => r.o.in_place = true,
+        "--dry-run" => r.o.dry_run = true,
+        "--json" => if r.o.command == Command.Schema { r.o.json = true } else { r.syntax(.Json)? },
+        "--toml" => r.syntax(.Toml)?,
+        "--yaml" => r.syntax(.Yaml)?,
+        "--max-depth" if r.o.command == Command.Schema => { let t = r.take(flag, "a depth")?; r.o.max_depth = whole(flag, t, 1000)? },
+        "--help" => r.o.command = .Help,
+        "--version" => r.o.command = .Version,
+        _ => fail Usage { why: "unknown flag $flag" },
+    }
+}
+
+fn ArgReader.short(mut r: ArgReader, flag: str) fails { Usage } {
+    let letters = std.bytes.of_str(flag)
+    for i in 1..letters.len() {
+        let name = match letters[i] {
+            'r' => "--raw-output", 'j' => "--join-output", 'c' => "--compact-output", 'e' => "--exit-status",
+            'n' => "--null-input", 's' => "--slurp", 'R' => "--raw-input", 'S' => "--sort-keys",
+            'a' => "--ascii-output", 'M' => "--monochrome-output", 'i' => "--in-place", 'f' => "--from-file",
+            'h' => "--help", 'V' => "--version",
+            _ => fail Usage { why: if flag.len() == 2 { "unknown flag $flag" } else { "unknown flag -${std.text.from_utf8_lossy(letters[i..i + scalar_at(letters, i).1])} in $flag" } },
+        }
+        r.long(name)?
+    }
+}
+
+/// Whether an argument is made to be flags. `-1` and `-(.a)` are filters.
+fn is_short(a: [u8]) -> bool { a.len() > 1 && a[0] == '-' && !is_digit(a[1]) && !(std.bytes.count_byte(".($$[{\"@", a[1]) > 0) }
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Usage } {
+    let r = ArgReader { args: args.clone() }
+    if args.len() > 0 {
+        r.at = 1
+        match args[0] {
+            "schema" => r.o.command = .Schema,
+            "torture-check" => return parse_torture(args)?,
+            "help" => { r.o.command = .Help; return r.o },
+            _ => r.at = 0,
+        }
+    }
+    let flags = true
+    while r.at < r.args.len() {
+        let a = r.args[r.at].clone()
+        r.at += 1
+        if flags && a == "--" { flags = false; continue }
+        if flags && a.starts_with("--") { r.long(a)? }
+        else if flags && is_short(a) { r.short(a)? }
+        else if r.o.command != Command.Schema && r.plain.is_empty() && r.o.filter_file.is_none() { r.plain.push(a) }
+        else if r.rest == NamedHow.FileText { r.plain.push(a) }
+        else { r.o.positional.push(Named { name: "", text: a, how: r.rest }) }
+        if r.o.command == Command.Help || r.o.command == Command.Version { return r.o }
+    }
+    r.settle()?
+    r.o
+}
+
+fn parse_torture(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options { command: .Torture }
+    for i in 1..args.len() {
+        match args[i] {
+            "--all" => o.all = true,
+            "--json" => o.json = true,
+            "--help" | "-h" => o.command = .Help,
+            _ => fail Usage { why: "unknown flag ${args[i]} for bjq torture-check" },
+        }
+    }
+    if o.command == Command.Torture && !o.all { fail Usage { why: "torture-check needs --all" } }
+    o
+}
+
+/// Sorts the plain arguments into filter and files, and refuses flags that contradict each other.
+fn ArgReader.settle(mut r: ArgReader) fails { Usage } {
+    let from: u64 = 0
+    if r.o.command != Command.Schema && r.o.filter_file.is_none() && r.plain.len() > 0 { r.o.filter = .Some(r.plain[0].clone()); from = 1 }
+    for i in from..r.plain.len() { r.o.files.push(r.plain[i].clone()) }
+    if r.o.command == Command.Schema {
+        if r.o.files.len() != 1 { fail Usage { why: "schema needs one file, or - for standard input" } }
+    }
+    if r.o.files.len() == 1 && r.o.files[0] == "-" { r.o.files.clear() }
+    if r.o.raw_input {
+        if r.o.syntax != Syntax.Auto { fail Usage { why: "--raw-input reads plain text, so it does not go with --json, --toml or --yaml" } }
+        r.o.syntax = .Raw
+    }
+    if !r.o.in_place && !r.o.dry_run { return }
+    r.o.command = .Edit
+    if r.o.files.is_empty() { fail Usage { why: "--in-place and --dry-run need a file to edit" } }
+    if r.o.filter.is_none() && r.o.filter_file.is_none() { fail Usage { why: "no filter given" } }
+    for (on, flag) in [(r.o.raw_input, "--raw-input"), (r.o.raw, "--raw-output"), (r.o.no_input, "--null-input"), (r.o.slurp, "--slurp"), (r.o.status, "--exit-status")] {
+        if on { fail Usage { why: "$flag does not go with --in-place" } }
+    }
+}
+
+pub const HELP: str = "bjq - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
+
+  bjq [FLAGS] FILTER [FILE...]       query files or standard input
+  bjq -i FILTER FILE...              edit files in place, all or nothing for each file
+  bjq schema FILE|- [--max-depth N] [--json]
+                                     show the shape of a file in a few tokens
+  bjq torture-check --all [--json]   run the built-in checks
+
+Input     .toml, .yaml and .yml files are read as such, all else as JSON or JSONL.
+  --json --toml --yaml               name the format of the input
+  -n, --null-input                   run once with null; read with input and inputs
+  -s, --slurp                        read all inputs into one array
+  -R, --raw-input                    each line is a string
+Output
+  -r, --raw-output                   print strings without quotes
+  -j, --join-output                  like -r, without line ends
+  -c, --compact-output               one line for each result
+  -S, --sort-keys                    sort the keys of objects
+  -a, --ascii-output                 escape all but ASCII
+  --tab, --indent N                  indent with tabs, or N spaces (0 to 7)
+  --unbuffered                       write each result at once
+  -e, --exit-status                  let the last result decide the exit status
+Variables
+  --arg NAME TEXT                    $$NAME is a string
+  --argjson NAME JSON                $$NAME is a JSON value
+  --rawfile NAME FILE                $$NAME is the text of a file
+  --slurpfile NAME FILE              $$NAME is an array of the values in a file
+  --args, --jsonargs                 what follows the filter goes to $$ARGS.positional
+  -f, --from-file FILE               read the filter from a file
+Editing
+  -i, --in-place                     replace the file with the result
+  --dry-run                          print what -i would write, and write nothing
+  -h, --help    -V, --version
+
+Exit status: 0 done. With -e: 1 when the last result is false or null, 4 without a result.
+2 bad usage, or a file that cannot be read. 3 bad filter, or a file that is off limits. 5 an error in the filter,
+malformed input, or a failed write.
+"
