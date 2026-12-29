@@ -26,11 +26,23 @@ test "command line: commands" {
 }
 
 test "command line: refusals name the flag" {
+    for (args, name) in [("--bad=SECRET", "--bad"), ("-rxSECRET", "-x"), ("-r=SECRET", "-r"), ("--indent SECRET", "--indent"), ("schema --max-depth SECRET", "--max-depth"), ("torture-check --bad=SECRET", "--bad")] {
+        let why = refusal(args.split(" "))
+        assert why.contains(name) && !why.contains("SECRET")
+    }
     for (args, want) in [("--nope", "unknown flag --nope"), ("-rZ .", "unknown flag -Z in -rZ"), ("-Z", "unknown flag -Z"), ("schema -r f", "unknown flag --raw-output for bjq schema"), ("--max-depth 2 .", "unknown flag --max-depth"), ("--indent 8", "--indent needs a number from 0 to 7, not 8"), ("-i . -s f", "--slurp does not go with --in-place"), ("-i .", "--in-place and --dry-run need a file to edit"), ("schema a b", "schema needs one file, or - for standard input"), ("--toml --yaml", "only one of --json, --toml and --yaml can be used"), ("-R --toml", "--raw-input reads plain text, so it does not go with --json, --toml or --yaml")] {
         let list: Vec<str> = []
         for w in args.split(" ") { list.push(w.clone()) }
         assert refusal(list) == want
     }
+}
+
+test "file fence also protects hook directories at any depth" {
+    for path in [".git/hooks/pre-commit", "a/.git/HOOKS/check", "/a/b/.git/hooks/check", "a/.git/./hooks/check", "id_rsa", "credentials.json"] {
+        assert (try { no_secret(path)?; false } catch { Refusal.Fenced { .. } => true, _ => ? })
+    }
+    no_secret("hooks/check")?
+    no_secret(".git/hooks-example/check")?
 }
 
 fn shape_of(texts: Vec<str>, depth: u32) -> str fails { BadJson } {

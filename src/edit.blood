@@ -7,41 +7,47 @@ struct Loaded { path: str, real: str, bytes: std.bytes.Bytes, st: std.sys.Stat }
 
 fn disk(what: str, e: std.sys.IoError) -> Stopped { Stopped { why: "$what: ${e.kind.message()}", code: 5 } }
 
-fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified }
+fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id().is_some() && a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified &&
+        a.changed == b.changed && a.mode == b.mode && a.nlink == 1 && b.nlink == 1
+}
 
-fn load_target(path: str) -> Loaded needs { std.sys.Fs } fails { Stopped } {
-    let real = try { clear_path(path)? } catch {
-        Refusal.Fenced { why } => fail Stopped { why: "$path is off limits: $why", code: 3 },
+fn target_path(path: str) -> str needs { std.sys.Fs } fails { Stopped } {
+    try { clear_path(path)? } catch {
+        Refusal.Fenced { why } => fail Stopped { why: "file is off limits: $why", code: 3 },
         Refusal.Missing { why } => fail Stopped { why: "Could not open $path: $why", code: 2 },
     }
+}
+
+fn load_target(path: str, real: str) -> Loaded needs { std.sys.Fs } fails { Stopped } {
     let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { kind, .. } => fail Stopped { why: "Could not open $path: ${kind.message()}", code: 2 } }
     if st.kind is .Symlink { fail Stopped { why: "$path is a symbolic link, which -i does not follow. Name the file itself", code: 3 } }
     if !(st.kind is .File) { fail Stopped { why: "$path is not a regular file", code: 2 } }
-    let bytes = load(path)?
+    if st.nlink != 1 { fail Stopped { why: "file is off limits: expected one hard link", code: 3 } }
+    let bytes = load(real)?
     let now = try { std.sys.Fs.lstat(real)? } catch { e => fail disk("Could not read $path", e) }
     if !same_file(now, st) { fail Stopped { why: "$path changed while it was read. Try again", code: 5 } }
-    Loaded { path: path.clone(), real, bytes: move bytes, st }
+    Loaded { path: path.clone(), real: real.clone(), bytes: move bytes, st }
 }
 
 /// Nanoseconds to wait for another `bjq` in the same folder.
 const LOCK_WAIT: u64 = 10_000_000_000
 
 /// Holds the folder until the descriptor is closed, so that of two edits at once none is lost.
-fn lock_folder(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { Stopped } {
-    let fd = std.sys.Fs.open(dir, .Read) ?? return .None
+fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Stopped } {
+    let fd = try { std.sys.Fs.open(dir, .Read)? } catch { e => fail disk("Could not open the folder for locking", e) }
     let start = std.sys.Clock.now()
     loop {
         let kind = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch { std.sys.IoError { path: _, kind } => kind }
-        // Some network file systems have no locks. The check before the rename is still there.
-        if !(kind is .WouldBlock) { break }
+        if !(kind is .WouldBlock) { std.sys.Fs.close_quiet(move fd); fail Stopped { why: "Could not lock the folder: ${kind.message()}", code: 5 } }
         if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { std.sys.Fs.close_quiet(move fd); fail Stopped { why: "another edit holds the folder for over 10 seconds", code: 5 } }
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    .Some(move fd)
+    fd
 }
 
 /// Puts `new` in the place of the file: a complete temporary file beside it, then one rename.
-fn commit(f: Loaded, new: [u8]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Stopped } {
+fn commit(f: Loaded, new: [u8]) needs { std.sys.Fs, std.os.Libc } fails { Stopped } {
     let dir = std.path.parent(f.real) ?? "."
     let (pid, nonce) = std.sys.Fs.temp_seed(f.real)
     let temp = "$dir/.bjq-$pid-$nonce.tmp"
@@ -56,8 +62,6 @@ fn commit(f: Loaded, new: [u8]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
         std.sys.Fs.write_all(fd, new)?
         std.os.fchmod(fd.borrow().raw_fd(), (f.st.mode & 4095).to_u32())?
         std.sys.Fs.sync(fd, .Stable)?
-        let held = lock_folder(dir)?
-        defer { if move held is .Some(lock) { std.sys.Fs.close_quiet(move lock) } }
         if !same_file(std.sys.Fs.lstat(f.real)?, f.st) { fail Stopped { why: "${f.path} changed after it was read, so it stays as it is. Try again", code: 5 } }
         std.sys.Fs.rename(temp, f.real)?
     } catch {
@@ -119,8 +123,8 @@ fn Heap.documents(mut h: Heap, text: [u8], kind: Syntax) -> Vec<Val> fails { Bad
 fn Heap.new_text(mut h: Heap, text: str, kind: Syntax, old: Vec<Val>, new: Vec<Val>) -> str fails { NoEdit } {
     if kind == Syntax.Yaml { return h.edit_yaml(text, old, new)? }
     if !(new[0] is .Obj { .. }) { fail NoEdit { why: "a TOML file is a table, and the result is not" } }
-    if h.len(new[0]) == 0 { return "" }
-    let changes = h.changes(old[0], new[0])
+    // A replacement of the root table must not erase unrelated comment lines.
+    let changes = h.changes(old[0], new[0], true)
     h.edit_toml(text, changes)?
 }
 
@@ -143,7 +147,11 @@ fn Heap.render_text(mut h: Heap, f: Loaded, kind: Syntax) -> str fails { Stopped
 // ---- The command ----
 
 fn edit_one(path: str, o: Options, mut r: Runner, mut h: Heap) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc } fails { std.sys.IoError, Stopped } {
-    let f = load_target(path)?
+    let real = target_path(path)?
+    // Serialize the entire read-modify-write operation. A preview never takes a writer lock.
+    let held: Option<std.os.Fd> = if o.dry_run { .None } else { .Some(lock_folder(std.path.parent(real) ?? ".")?) }
+    defer { if move held is .Some(lock) { std.sys.Fs.close_quiet(move lock) } }
+    let f = load_target(path, real)?
     let kind = if o.syntax == Syntax.Auto { syntax_of(path) } else { o.syntax }
     if kind != Syntax.Json && (o.style_set || o.style.sort || o.style.ascii) { fail Stopped { why: "the flags for the output format are for JSON, and $path is not", code: 2 } }
     h.kept.clear()

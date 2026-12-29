@@ -56,9 +56,9 @@ fn Diff.go(mut d: Diff, s: Step) { d.path.push(match s { .Key { name } => .Key {
 fn Diff.back(mut d: Diff) { d.path.truncate(d.path.len() - 1) }
 
 /// The changes that lead from `old` to `new`.
-fn Heap.changes(mut h: Heap, old: Val, new: Val) -> Vec<Change> {
+fn Heap.changes(mut h: Heap, old: Val, new: Val, keep_table: bool = false) -> Vec<Change> {
     let d = Diff {}
-    h.compare(old, new, mut d)
+    h.compare(old, new, mut d, keep_table)
     let Diff { out, .. } = move d
     out
 }
@@ -70,9 +70,9 @@ fn Heap.share_key(mut h: Heap, old: Val, new: Val) -> bool {
     false
 }
 
-fn Heap.compare(mut h: Heap, old: Val, new: Val, mut d: Diff) {
+fn Heap.compare(mut h: Heap, old: Val, new: Val, mut d: Diff, keep_table: bool = false) {
     if h.equal(old, new) { return }
-    if old is .Obj { .. } && new is .Obj { .. } && h.share_key(old, new) {
+    if old is .Obj { .. } && new is .Obj { .. } && (keep_table || h.share_key(old, new)) {
         d.enter(new)
         for i in 0..h.len(old) {
             let (k, _) = h.entry(old, i)

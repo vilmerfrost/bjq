@@ -45,7 +45,7 @@ pub struct Stopped { why: str, code: u8 }
 
 fn load(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Stopped } {
     try { read_file(path)? } catch {
-        Refusal.Fenced { why } => fail Stopped { why: "$path is off limits: $why", code: 3 },
+        Refusal.Fenced { why } => fail Stopped { why: "file is off limits: $why", code: 3 },
         Refusal.Missing { why } => fail Stopped { why: "Could not open $path: $why", code: 2 },
     }
 }

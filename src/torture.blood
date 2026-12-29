@@ -287,6 +287,8 @@ fn formats(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
     c.put("x.json", "{\"a\": 4}\n")?
     c.gives([".a", "--toml", "conf"], "", "1\n")?
     c.gives([".a", "UP.TOML", "x.yaml", "x.json"], "", "2\n3\n4\n")?
+    c.put("rows.jsonl", "{\"a\":5}\n{\"a\":6}\n")?
+    c.gives([".a", "rows.jsonl", "x.yaml", "UP.TOML", "rows.jsonl"], "", "5\n6\n3\n2\n5\n6\n")?
     c.put("odd.yaml", "{\"a\": 5}\n{\"a\": 6}\n")?
     c.gives([".a", "--json", "odd.yaml"], "", "5\n6\n")?
     c.refuses(2, "only one of", ["--toml", "--yaml", ".a", "conf"])?
@@ -383,6 +385,15 @@ fn edit_lines(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys
 }
 
 fn edit_toml_text(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let header = "# settings\r\n\r\n"
+    c.put("notes.toml", header)?
+    c.gives(["-i", ".", "notes.toml"], "", "")?
+    c.same("notes.toml", header)?
+    c.put("notes.toml", "${header}[[item]]\r\n\"key.dot\" = 1 # inline\r\n")?
+    c.gives(["-i", ".item[0][\"key.dot\"] = 2", "notes.toml"], "", "")?
+    c.same("notes.toml", "${header}[[item]]\r\n\"key.dot\" = 2 # inline\r\n")?
+    c.gives(["-i", "del(.item)", "notes.toml"], "", "")?
+    c.same("notes.toml", header)?
     c.put("p.toml", PYPROJECT)?
     c.gives(["-i", ".project.version = \"0.2.0\" | .project.dependencies += [\"rich\"] | .tool.ruff[\"line-length\"] = 120", "p.toml"], "", "")?
     let want = PYPROJECT.replace("0.1.0", "0.2.0").replace("    \"pydantic>=2\",\n", "    \"pydantic>=2\",\n    \"rich\",\n").replace("= 100", "= 120")
@@ -447,12 +458,13 @@ fn edit_yaml_more(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std
 
 fn writers(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("n.json", "{\"n\":0,\"pad\":\"${"x".repeat(20_000)}\"}\n")?
-    // Readers must never see half a file, and a writer that lost a race has to say so: every exit 0 counts.
+    // Every cooperating writer must read the result of the previous writer.
     let r = c.shell("for w in 1 2 3 4; do (for i in $$(seq 25); do \"$$0\" -i '.n += 1' n.json 2>/dev/null && echo x; done) & done > done.txt; for i in $$(seq 60); do \"$$0\" -e '.pad | length == 20000' n.json >/dev/null || echo bad; done; wait")?
     c.expect(r.out == "", "a reader saw ${brief_text("${r.out}${r.err}")}")
     let edits = c.see("done.txt")?.lines().len()
     let n = c.bjq([".n", "n.json"], "")?.out.trim().parse_u64() ?? 0
     c.expect(n > 0 && n == edits, "$edits edits counted to $n")
+    c.expect(edits == 100, "only $edits of 100 writers succeeded")
     for e in std.sys.Fs.list(c.dir)? { c.expect(!e.name.starts_with(".bjq-"), "${e.name} was left behind") }
 }
 
@@ -466,12 +478,23 @@ fn links(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoEr
     c.refuses(3, "symbolic link", ["--dry-run", ".a = 2", "link.json"])?
     c.same("real.json", "{\"a\":1}\n")?
     c.expect(std.sys.Fs.lstat("${c.dir}/link.json")?.kind is .Symlink, "the link is gone")
+    let made = c.command(["/bin/ln", "real.json", "alias.json"], "", [])?
+    c.expect(made.code == 0, "could not make the hard link")
+    for path in ["real.json", "alias.json", "link.json"] {
+        c.refuses(3, "off limits", [".", path.clone()])?
+        c.refuses(3, "off limits", ["schema", path.clone()])?
+        c.refuses(3, "off limits", ["-n", "--rawfile", "x", path.clone(), "$$x"])?
+    }
+    c.refuses(3, "off limits", ["-i", ".a = 3", "alias.json"])?
+    c.refuses(3, "off limits", ["--dry-run", ".a = 3", "real.json"])?
+    c.same("alias.json", "{\"a\":1}\n")?
+    c.same("real.json", "{\"a\":1}\n")?
 }
 
 fn secrets(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let text = "{\"a\":\"SECRET\"}\n"
     c.put("ok.json", "{\"a\":1}\n")?
-    for name in [".env", ".env.local", "tls/server.key", "tls/server.pem"] {
+    for name in [".env", ".env.local", "tls/server.key", "tls/server.pem", "id_rsa", "credentials.json", ".git/hooks/pre-commit"] {
         c.put(name, text)?
         let _ = c.command(["/bin/ln", "-sf", name.clone(), "plain.json"], "", [])?
         for path in [name.clone(), "${c.dir}/$name", "./$name", "plain.json"] {
@@ -484,6 +507,7 @@ fn secrets(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
                 let r = c.bjq(args, "")?
                 c.expect(r.code == 3 && r.err.contains("off limits"), "bjq ${std.text.join(args, " ")} gave ${r.code} ${brief_text("${r.out}${r.err}")}")
                 c.expect(!r.err.contains("SECRET") && !r.out.contains("SECRET"), "bjq ${std.text.join(args, " ")} shows the secret")
+                c.expect(!r.err.contains(path), "a refusal quoted the fenced path")
             }
         }
         c.expect(c.see(name)? == text, "$name changed")
@@ -494,6 +518,10 @@ fn secrets(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
 }
 
 fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (flags, name) in [("--bad=SECRET", "--bad"), ("-rxSECRET", "-x"), ("schema --max-depth SECRET", "--max-depth"), ("--indent SECRET", "--indent"), ("torture-check --bad=SECRET", "--bad")] {
+        let r = c.bjq(flags.split(" "), "")?
+        c.expect(r.code == 2 && r.out == "" && r.err.contains(name) && !r.err.contains("SECRET"), "unsafe diagnostic for $name")
+    }
     c.put("a.json", "1\n")?
     c.refuses(2, "unknown flag --colour", ["--colour", "."])?
     c.refuses(2, "unknown flag -x", ["-x", "."])?
@@ -556,6 +584,12 @@ fn schema_other(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
 }
 
 fn schema_large(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let nested = "{\"x\":".repeat(10_000)
+    nested.push("0")
+    nested.push("}".repeat(10_000))
+    c.shape(["-", "--max-depth", "1"], nested, "{x: {... 1 keys}}")?
+    let deep = c.bjq(["schema", "-"], "[$nested]")?
+    c.expect(deep.code == 5 && deep.err.contains("depth"), "schema did not reject excessive nesting cleanly")
     // Keys that are data, and more fields than fit.
     let ids = ""
     for i in 0..500u64 { if i > 0 { ids.push(",") }; ids.push("\"id-$i\":{\"n\":$i,\"s\":\"x\"}") }
@@ -573,6 +607,7 @@ fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
     let runs: Vec<(str, Vec<str>)> = [
         ("query", [".a", "a.json"]), ("schema", ["schema", "a.json"]), ("edit", ["-i", ".private_word = 2", "a.json"]), ("help", ["--help"]),
         ("version", ["--version"]), ("query", ["--private-word"]), ("query", [".private_word | error", "a.json"]),
+        ("query", ["-nr", "\"é😀\""]), ("query", ["-nr", "\"x\" * 70000"]),
     ]
     let seen: Vec<Ran> = []
     for (_, args) in runs {
@@ -586,7 +621,7 @@ fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
     for i in 0..runs.len() {
         let v = std.json.Value.parse(lines[i]) ?? .Null
         let bytes = seen[i].out.len()
-        c.expect(field_text(v, "tool") == "bjq" && field_text(v, "cmd") == runs[i].0 && !lines[i].contains("private"), "the names in ${lines[i]}")
+        c.expect(field_text(v, "tool") == "bjq" && field_text(v, "cmd") == runs[i].0 && !lines[i].contains("private") && !lines[i].contains("a.json") && !lines[i].contains(c.dir), "unexpected telemetry labels or path")
         c.expect((v.get("exit") ?? .Null).as_u64() == Option.Some(seen[i].code.to_u64()) && (v.get("out_bytes") ?? .Null).as_u64() == Option.Some(bytes), "the numbers in ${lines[i]}")
         for key in ["project", "us", "rss_kb", "est_tokens"] { c.expect(!((v.get(key) ?? .Null) is .Null), "$key is not in ${lines[i]}") }
     }
@@ -599,6 +634,8 @@ fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
         c.expect(r.code == seen[i].code && r.out == seen[i].out && r.err == seen[i].err, "${runs[i].0} answers otherwise without telemetry")
     }
     c.expect(c.see("log.jsonl")?.lines().len() == runs.len(), "a record in spite of BLOODTOOLS_TELEMETRY=0")
+    let off = c.command([c.exe.clone(), "-nr", "\"é😀\""], "", [log.clone(), "BLOODTOOLS_NO_TELEMETRY=1"])?
+    c.expect(off.out == "é😀\n" && c.see("log.jsonl")?.lines().len() == runs.len(), "BLOODTOOLS_NO_TELEMETRY=1 did not disable logging")
 }
 
 fn closed_pipe(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {

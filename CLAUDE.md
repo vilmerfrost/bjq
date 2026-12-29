@@ -5,6 +5,6 @@
    or less, writes in `edit.blood` only.
 3. **Real jq decides.** Run it before you change what a filter prints, and record the case in `parity.blood`.
 4. **Doubt is a refusal.** An edit that does not read back as the wanted value is not written.
-5. Gate: `blood check && blood lint && blood test` (`30/30`), a release build, `./bjq torture-check --all` (`41/41`), then
+5. Gate: `blood check && blood lint && blood test` (`32/32`), a release build, `./bjq torture-check --all` (`41/41`), then
    `bsynth scan --repo . --json`. No findings. On macOS and on Linux.
 6. [README.md](README.md) and the help text change with the behavior, in the same commit.

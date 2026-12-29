@@ -27,6 +27,11 @@ test "changes: elements that stay are not touched" {
 }
 
 test "TOML: values change, comments stay" {
+    let note = "# keep this\r\n\r\n"
+    assert edited(.Toml, note, ["{}"])? == note
+    assert edited(.Toml, "${note}[[t]]\r\nx = 1\r\n", ["{}"])? == note
+    assert edited(.Toml, "${note}x = 1\r\n", ["{}"])? == note
+    assert edited(.Toml, "# keep\na = 1\n", ["{\"b\":2}"])? == "# keep\nb = 2\n"
     let text = "# head\na = 1 # one\n\n[t]\nlist = [\n  1, # first\n  2\n]\n"
     assert edited(.Toml, text, ["{\"a\":2,\"t\":{\"list\":[1,2]}}"])? == text.replace("a = 1", "a = 2")
     assert edited(.Toml, text, ["{\"a\":1,\"t\":{\"list\":[1,2,3]}}"])? == text.replace("  2\n", "  2,\n  3\n")
@@ -34,6 +39,15 @@ test "TOML: values change, comments stay" {
     assert edited(.Toml, text, ["{\"a\":1,\"t\":{\"list\":[1,2]},\"u\":{\"v\":{\"w\":true}}}"])? == "$text\n[u.v]\nw = true\n"
     assert edited(.Toml, "a = [1]\n", ["{\"a\":[1,\"x\\\"y\",{\"k k\":[1.5]}]}"])? == "a = [1, \"x\\\"y\", { \"k k\" = [1.5] }]\n"
     assert edited(.Toml, "a = 1\r\nb = 2\r\n", ["{\"a\":1,\"b\":3}"])? == "a = 1\r\nb = 3\r\n"
+}
+
+test "edit identity includes mode, status changes and link count" {
+    let st = std.sys.Stat { kind: .File, len: 5, inode: 12, modified: std.time.Timestamp { ns: 1 }, nlink: 1 }
+    assert same_file(st, st)
+    assert !same_file(st, std.sys.Stat { nlink: 2, ..st })
+    assert !same_file(st, std.sys.Stat { changed: std.time.Timestamp { ns: 2 }, ..st })
+    assert !same_file(st, std.sys.Stat { mode: 384, ..st })
+    assert !same_file(st, std.sys.Stat { inode: 13, ..st })
 }
 
 test "TOML: what it cannot say is refused" {
@@ -144,5 +158,5 @@ fn random_edits(kind: Syntax, from: u64, count: u64) -> str fails { BadText, NoE
     ""
 }
 
-test "YAML: random edits read back as asked" { assert random_edits(.Yaml, 0, 3000)? == "" }
-test "TOML: random edits read back as asked" { assert random_edits(.Toml, 0, 3000)? == "" }
+test "YAML: random edits read back as asked" { assert random_edits(.Yaml, 0, 4000)? == "" }
+test "TOML: random edits read back as asked" { assert random_edits(.Toml, 0, 4000)? == "" }

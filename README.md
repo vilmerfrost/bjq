@@ -42,7 +42,8 @@ Output is always JSON.
 | `-f FILE` | Read the filter from a file |
 | `--unbuffered` | Write each result at once |
 
-An unknown flag is an error that names the flag. `bjq --help` has the full list.
+An unknown flag is an error that names the flag without repeating an attached `=VALUE`. `bjq --help` has the full list.
+The reader checks the format once per file, including when a JSONL stream follows a YAML or TOML file.
 
 The language is that of jq 1.8.2: paths, slices, `?`, `//`, `if`, `try`, `reduce`, `foreach`, `label`, functions, destructuring,
 `limit`, `path`, updates with `|=`, regular expressions, `@csv` and the other formats, dates in UTC, `input`, `$ENV`, SQL-style functions
@@ -78,9 +79,12 @@ indentation of the file. The new text is read again before it is written. If it 
 edit is refused and the file stays as it is.
 
 1. The path must pass the fence. A symbolic link is refused; name the file itself.
-2. `flock` on the folder, so that two edits at once are both kept.
+2. Lock the folder with `flock` before reading and hold it through the rename. If locking fails or takes over ten seconds,
+   the edit stops with exit 5. A dry run reads without taking the lock.
 3. A new file in the same folder (`.bjq-*.tmp`, `O_EXCL`) with the mode of the original, then `fsync`. The original is opened with `O_NOFOLLOW`.
-4. Stop if the original has changed since it was read. Then rename, and `fsync` the folder.
+4. Check identity, size, mode, link count and modification and status times again. Stop on any change. Then rename and `fsync` the folder.
+
+TOML edits preserve the file header even when the last table is deleted. Editing a comment-only file with `.` leaves it intact.
 
 With several files, each is replaced on its own. Ownership by someone else, extended attributes and ACLs are not kept. Another program
 that does not take the lock can still write in the instant between the last check and the rename.
@@ -112,8 +116,9 @@ $ bjq schema ci.yml
 ## Safety
 
 Every path is held against the fence of [bsafe](https://github.com/vilmerfrost/bsafe), as written and as it resolves. Environment
-files, private keys and credential files are refused with exit 3, also for `-f`, `--rawfile` and `--slurpfile`, and no message quotes
-them. This keeps an agent from an accident. It is no sandbox: text that comes in through standard input is not checked.
+files, private keys, credential files, Git hooks under `.git/hooks` and regular files with multiple hard links are refused with
+exit 3. This also applies to `schema`, `-i`, `--dry-run`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
+This keeps an agent from an accident. Text that comes in through standard input is not checked.
 
 ## Speed
 
@@ -134,11 +139,11 @@ jq's to 4.7 ms. Memory grows with the largest single value, not with the length 
 
 Each call appends one line to a local file through [btelemetry](https://github.com/vilmerfrost/btelemetry): the kind of command, folder
 name, time, memory, bytes printed, an estimate of the tokens and the exit status. Never filters, paths or text. Nothing leaves the
-machine. `BLOODTOOLS_TELEMETRY=0` turns it off.
+machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it off.
 
 ## Verify
 
-`blood check && blood lint && blood test` (30 tests), then `./bjq torture-check --all` (41 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && blood test` (32 tests), then `./bjq torture-check --all` (41 checks). See [AGENTS.md](AGENTS.md).
 
 ## Credits
 

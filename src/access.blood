@@ -10,7 +10,8 @@ pub enum Refusal {
 }
 
 fn no_secret(path: str) fails { Refusal } {
-    if bsafe.fence.check_path(bsafe.fence.FencePolicy.default(), path) is .Deny { reason } { fail .Fenced { why: reason.clone() } }
+    let policy = bsafe.fence.FencePolicy { extra_deny_globs: [".git/hooks", "**/.git/hooks"] }
+    if bsafe.fence.check_path(policy, path) is .Deny { reason } { fail .Fenced { why: reason.clone() } }
 }
 
 /// Where `path` leads, after both names have passed the fence.
@@ -32,20 +33,26 @@ pub fn open_input(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Refusal }
     for _ in 0..100 {
         let real = clear_path(path)?
         let fd = try { std.sys.Fs.open(real, .Read)? } catch { std.sys.IoError { path: _, kind } => fail .Missing { why: kind.message() } }
-        let same = try { is_checked(fd, real)? } catch { std.sys.IoError { .. } => false }
-        if same { return fd }
+        let checked = try { check_open(fd, real)? } catch { std.sys.IoError { .. } => Check.Retry }
+        if checked is .Safe { return fd }
         std.sys.Fs.close_quiet(move fd)
-        if is_folder(real) { fail .Missing { why: "it is a folder" } }
+        if checked is .Linked { fail .Fenced { why: "multiple hard links" } }
+        if checked is .Folder { fail .Missing { why: "it is a folder" } }
     }
     fail .Missing { why: "it is replaced all the time" }
 }
 
-/// Whether the open file is still the one at the path that was checked, and no folder.
-fn is_checked(fd: std.os.Fd, real: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+@derive(Copy)
+enum Check { Safe, Linked, Folder, Retry }
+
+/// Check the descriptor before reading. An unlinked inode can mean a concurrent rename.
+fn check_open(fd: std.os.Fd, real: str) -> Check needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind is .Dir { return false }
-    if !(st.kind is .File) { return true }
-    std.sys.Fs.lstat(real)?.file_id() == st.file_id()
+    if st.kind is .Dir { return .Folder }
+    if !(st.kind is .File) { return .Safe }
+    if st.nlink > 1 { return .Linked }
+    if st.nlink == 0 || st.file_id().is_none() || std.sys.Fs.lstat(real)?.file_id() != st.file_id() { return .Retry }
+    .Safe
 }
 
 /// A whole file.
@@ -56,5 +63,3 @@ pub fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Refu
     try { while std.sys.Fs.read_some(fd, mut out)? > 0 { } } catch { std.sys.IoError { path: _, kind } => fail .Missing { why: kind.message() } }
     out
 }
-
-fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }

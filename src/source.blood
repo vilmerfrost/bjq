@@ -11,6 +11,8 @@ pub struct BadInput { why: str, fenced: bool = false, fatal: bool = false }
 
 pub linear struct Source {
     files: Vec<str>, syntax: Syntax,
+    /// Resolve Auto once per input, never once per JSONL record.
+    current: Syntax = .Json,
     next_file: u64 = 0,
     /// Set while standard input or a file is open.
     open: bool = false, fd: Option<std.os.Fd> = .None, name: Option<str> = .None,
@@ -24,7 +26,8 @@ pub fn Source.new(files: Vec<str>, syntax: Syntax) -> Source { Source { files: f
 
 /// An input that is in memory already.
 pub fn Source.of_bytes(name: str, data: [u8], syntax: Syntax) -> Source {
-    let s = Source { files: [name.clone()], syntax, next_file: 1, open: true, name: .Some(name.clone()), ended: true }
+    let current = if syntax == Syntax.Auto { syntax_of(name) } else { syntax }
+    let s = Source { files: [name.clone()], syntax, current, next_file: 1, open: true, name: .Some(name.clone()), ended: true }
     s.buf.push_bytes(data)
     s
 }
@@ -54,13 +57,14 @@ fn Source.advance(mut s: Source) -> bool needs { std.sys.Fs } fails { BadInput }
         let path = s.files[s.next_file].clone()
         s.next_file += 1
         let fd = try { open_input(path)? } catch {
-            Refusal.Fenced { why } => fail BadInput { why: "$path is off limits: $why", fenced: true, fatal: true },
+            Refusal.Fenced { why } => fail BadInput { why: "file is off limits: $why", fenced: true, fatal: true },
             Refusal.Missing { why } => fail BadInput { why: "Could not open $path: $why" },
         }
         if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
         s.name = .Some(path)
     }
     if s.files.is_empty() { s.next_file = 1 }
+    s.current = if s.syntax == Syntax.Auto { syntax_of(s.title()) } else { s.syntax }
     s.open = true
     s.ended = false
     s.buf.clear()
@@ -106,7 +110,7 @@ pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs
     loop {
         if h.waiting.len() > 0 { let i = h.waiting.len() - 1; let v = h.waiting[i]; h.waiting.truncate(i); return .Some(v) }
         if !s.open { if !s.advance()? { return .None } }
-        let kind = if s.syntax == Syntax.Auto { syntax_of(s.title()) } else { s.syntax }
+        let kind = s.current
         let found = match kind { .Raw => s.read_line(mut h)?, .Toml | .Yaml => { s.read_document(kind, mut h)?; Option<Val>.None }, _ => s.read_value(mut h)? }
         if found is .Some(_) { return found }
         s.count_lines()

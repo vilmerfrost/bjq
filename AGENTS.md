@@ -42,9 +42,10 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
   collection must be reachable from the roots of the heap: the stack, `waiting` or `kept`.
 - Nesting must not cost stack. Walk deep values with a list of open work, as `Mover` and `Writer` do.
 - An editor may give up but never guess: `edit.blood` reads each new text again and refuses it when it is not the wanted value.
-  `random_edits` in `edit_tests.blood` tries 3,000 random edits for each format; raise the count after a change there.
+  `random_edits` in `edit_tests.blood` tries 4,000 random edits for each format. Raise the count after a change there.
 - **Only `edit.blood` writes to disk**, through a temporary file in the same folder and a rename under the folder lock.
-- An error never quotes a fenced file. Every way to open a file goes through `access.blood`.
+- An error never quotes a fenced file. Every way to open a file goes through `access.blood`. Refuse Git hooks and multiple
+  hard links. Hold the folder lock from before reading the edit target until after the rename.
 - Telemetry labels are constants, never a word from outside.
 - `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock`.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
@@ -53,7 +54,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                        # 0 findings, 30/30
+blood check && blood lint && blood test                        # 0 findings, 32/32
 blood build --release -o ./bjq && ./bjq torture-check --all    # 41/41
 bsynth scan --repo . --json                                    # 0 hazards
 ```

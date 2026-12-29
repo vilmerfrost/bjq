@@ -190,9 +190,25 @@ fn run_edits(text: str, mut ops: Vec<toml.EditOp>) -> str fails { NoEdit } {
     out
 }
 
+/// The TOML editor can associate the file header with the first table and delete both.
+/// Keep complete leading comment and blank lines outside that deletion.
+fn header_end(text: str) -> u64 {
+    let start = 0u64
+    while start < text.len() {
+        let pos = start
+        while pos < text.len() && (text.byte(pos) == ' ' || text.byte(pos) == '\t' || text.byte(pos) == '\r') { pos += 1 }
+        if pos == text.len() || (text.byte(pos) != '#' && text.byte(pos) != '\n') { break }
+        let end = text.find_from("\n", pos) ?? break
+        start = end + 1
+    }
+    start
+}
+
 /// The text after `changes`.
 pub fn Heap.edit_toml(mut h: Heap, text: str, changes: Vec<Change>) -> str fails { NoEdit } {
-    let out = text.clone()
+    if changes.is_empty() { return text.clone() }
+    let start = header_end(text)
+    let out = text[start..text.len()].clone()
     let waiting: Vec<toml.EditOp> = []
     // Arrays that were written anew as a whole. Later changes inside of them are done with that.
     let done: Vec<u32> = []
@@ -200,10 +216,8 @@ pub fn Heap.edit_toml(mut h: Heap, text: str, changes: Vec<Change>) -> str fails
         if c.is_done(done) { continue }
         let path = copy_path(c.path)
         match c.what {
-            .Set { v, over: was_over } => {
-                let over = was_over
-                // No key stays, so nothing of the text does.
-                if path.is_empty() { out = ""; over = false }
+            .Set { v, over } => {
+                if path.is_empty() { fail NoEdit { why: "cannot replace the entire TOML document" } }
                 if !over { h.toml_sets(mut path, v, mut waiting)?; continue }
                 // A value takes the place of a value. A section has to go first, or its old keys would stay.
                 out = run_edits(out, mut waiting)?
@@ -235,5 +249,6 @@ pub fn Heap.edit_toml(mut h: Heap, text: str, changes: Vec<Change>) -> str fails
             },
         }
     }
-    run_edits(out, mut waiting)?
+    out = run_edits(out, mut waiting)?
+    if start == 0 { out } else { "${text[0..start]}$out" }
 }
