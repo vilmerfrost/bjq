@@ -56,13 +56,71 @@ test "v130: keyed array diff aligns reordered objects and catches missing or dup
     )?
     assert eq.equal && eq.unchanged_count == 2
 
-    // Type-distinct keys 1 vs "1" are NOT duplicates
+    // Type-distinct keys 1 vs "1" are NOT duplicates, and render distinctly ([id=1] vs [id="1"])
     let typed = diff_json_values(
         r#"[{"id":1,"v":"num"},{"id":"1","v":"str"}]"#,
         r#"[{"id":"1","v":"str"},{"id":1,"v":"num"}]"#,
         DiffOpts { key: .Some("id") },
     )?
     assert typed.equal && typed.unchanged_count == 2
+
+    let typed_diff = diff_json_values(
+        r#"[{"id":1,"v":"a"},{"id":"1","v":"b"}]"#,
+        r#"[{"id":1,"v":"a2"},{"id":"1","v":"b2"}]"#,
+        DiffOpts { key: .Some("id") },
+    )?
+    assert !typed_diff.equal && typed_diff.changes.len() == 2
+    assert typed_diff.changes[0].path == ".[id=1].v"
+    assert typed_diff.changes[1].path == ".[id=\"1\"].v"
+
+    // Blocker 1: under --key, /1/n and [1].n match positional index 1, NOT key value 1
+    let pos_a = r#"[{"id":1,"n":1},{"id":2,"n":3}]"#
+    let pos_b = r#"[{"id":1,"n":2},{"id":2,"n":3}]"#
+    let pos_ptr = diff_json_values(pos_a, pos_b, DiffOpts { key: .Some("id"), ignores: ["/1/n"] })?
+    assert !pos_ptr.equal && pos_ptr.changed_count == 1 && pos_ptr.changes[0].path == ".[id=1].n"
+    let pos_idx = diff_json_values(pos_a, pos_b, DiffOpts { key: .Some("id"), ignores: ["[1].n"] })?
+    assert !pos_idx.equal && pos_idx.changed_count == 1
+    let pos_zero = diff_json_values(pos_a, pos_b, DiffOpts { key: .Some("id"), ignores: ["/0/n"] })?
+    assert pos_zero.equal
+    let pos_wild = diff_json_values(pos_a, pos_b, DiffOpts { key: .Some("id"), ignores: ["/*/n"] })?
+    assert pos_wild.equal
+    let pos_keyed = diff_json_values(pos_a, pos_b, DiffOpts { key: .Some("id"), ignores: ["[id=1].n"] })?
+    assert pos_keyed.equal
+    // Explicit [id=1] only ignores numeric 1, not string "1" (and [id="1"] only ignores string "1")
+    let str_vs_num = diff_json_values(
+        r#"[{"id":1,"n":1},{"id":"1","n":1}]"#,
+        r#"[{"id":1,"n":2},{"id":"1","n":2}]"#,
+        DiffOpts { key: .Some("id"), ignores: ["[id=1].n"] },
+    )?
+    assert !str_vs_num.equal && str_vs_num.changes.len() == 1 && str_vs_num.changes[0].path == ".[id=\"1\"].n"
+
+    // Blocker 2: nested missing/duplicate key errors NEVER echo raw key values
+    let nested_miss = try {
+        diff_json_values(
+            r#"[{"id":"SECRET_QA","rows":[{}]}]"#,
+            r#"[{"id":"SECRET_QA","rows":[]}]"#,
+            DiffOpts { key: .Some("id") },
+        )?
+    }
+    let miss_path = match nested_miss { .Err(.MissingKey { path, .. }) => path, _ => "" }
+    assert !miss_path.is_empty() && !miss_path.contains("SECRET_QA") && miss_path.contains("[key#0]")
+
+    let nested_dup = try {
+        diff_json_values(
+            r#"[{"id":"SECRET_QA","rows":[{"id":"SECRET_QA"},{"id":"SECRET_QA"}]}]"#,
+            r#"[{"id":"SECRET_QA","rows":[]}]"#,
+            DiffOpts { key: .Some("id") },
+        )?
+    }
+    let dup_path = match nested_dup { .Err(.DuplicateKey { path, .. }) => path, _ => "" }
+    assert !dup_path.is_empty() && !dup_path.contains("SECRET_QA") && dup_path.contains("[key#0]")
+
+    // Blocker 3: added/removed/type-changed subtrees also validate --key recursively
+    assert (try { diff_json_values("{}", r#"{"rows":[{"id":1},{"id":1}]}"#, DiffOpts { key: .Some("id") })? }) is .Err(.DuplicateKey { .. })
+    assert (try { diff_json_values(r#"{"rows":[{"id":1},{"id":1}]}"#, "{}", DiffOpts { key: .Some("id") })? }) is .Err(.DuplicateKey { .. })
+    assert (try { diff_json_values("{}", r#"{"rows":[{}]}"#, DiffOpts { key: .Some("id") })? }) is .Err(.MissingKey { .. })
+    assert (try { diff_json_values("{}", r#"{"rows":[{"id":{"nested":"SECRET_QA"}}]}"#, DiffOpts { key: .Some("id") })? }) is .Err(.MissingKey { .. })
+    assert (try { diff_json_values(r#"{"rows":null}"#, r#"{"rows":[{"id":1},{"id":1}]}"#, DiffOpts { key: .Some("id") })? }) is .Err(.DuplicateKey { .. })
 
     // Missing key or null key fails cleanly
     assert (try { diff_json_values(r#"[{"id":1},{"name":"no-id"}]"#, "[]", DiffOpts { key: .Some("id") })? }) is .Err(.MissingKey { .. })
@@ -107,11 +165,25 @@ test "v130: in-memory MCP unwrap and projection work with zero I/O and fail clos
     let kept = project_jsonl(plain, ".result.content[0].text", true)?
     assert kept.len() == 1 && kept[0] == "\"saved ok\""
 
-    // Truncated structured JSON inside MCP text fails closed without echoing secrets
-    let broken_mcp = r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"secret\":\"SECRET\""}]}}"#
-    let res = try { project_jsonl(broken_mcp, ".", true)? }
-    let err = match res { .Err(.BadInput { why }) => why, _ => "" }
-    assert err.contains("malformed JSON") && !err.contains("SECRET")
+    // Truncated / non-RFC-8259 JSON inside MCP text fails closed without echoing secrets (Blocker 4)
+    let bad_mcp_cases: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"secret\":\"SECRET\""}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":01,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":NaN,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":+2,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":1.,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":1,\"note\":\"SECRET_QA\"} 2"}]}}"#,
+    ]
+    for bad_mcp in bad_mcp_cases {
+        let res = try { project_jsonl(bad_mcp, ".", true)? }
+        let err = match res { .Err(.BadInput { why }) => why, _ => "" }
+        assert err.contains("malformed JSON") && !err.contains("SECRET")
+    }
+
+    // Host-dependent filters signal NeedsHost in pure project_jsonl so CLI delegates to query() (Blocker 5)
+    for host_expr in ["input_filename", "now", "halt", "inputs", "$$ENV"] {
+        assert (try { project_jsonl("{\"a\":1}", host_expr, true)? }) is .Err(.NeedsHost)
+    }
 
     // Diff two MCP responses with --unwrap-mcp
     let mcp_a = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":1,\"ts\":10}"}]}}"#

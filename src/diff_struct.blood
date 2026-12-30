@@ -40,6 +40,7 @@ enum IgnoreStep {
     Key { name: str },
     Index { index: u32 },
     KeyOrIndex { name: str, index: u32 },
+    Keyed { field: str, canon: str },
     Any,
 }
 
@@ -51,7 +52,7 @@ struct IgnorePattern {
 enum PathSeg {
     Key { name: str },
     Index { index: u32 },
-    Keyed { label: str },
+    Keyed { field: str, canon: str, index_a: Option<u32>, index_b: Option<u32> },
 }
 
 fn unescape_pointer_seg(raw: str) -> Option<str> {
@@ -92,6 +93,33 @@ fn parse_pointer_ignore(path: str) -> Option<IgnorePattern> {
         }
     }
     .Some(IgnorePattern { anywhere: false, steps })
+}
+
+fn parse_keyed_selector(move field: str, b: [u8], mut i: u64) -> Option<IgnoreStep> {
+    if i >= b.len { return .None }
+    if b[i] == '"' {
+        let h = Heap { strict_json: true }
+        let v = h.read_json(b, mut i, true) ?? return .None
+        let .Some((canon, _)) = canonical_scalar_key(h, v) else { return .None }
+        return .Some(.Keyed { field, canon })
+    }
+    let s = i
+    while i < b.len && b[i] != ']' { i += 1 }
+    if i >= b.len || s == i { return .None }
+    let raw = b[s..i]
+    if std.bytes.eq(raw, "true") { return .Some(.Keyed { field, canon: "b:true" }) }
+    if std.bytes.eq(raw, "false") { return .Some(.Keyed { field, canon: "b:false" }) }
+    if std.bytes.eq(raw, "null") { return .None }
+    if is_digit(raw[0]) || raw[0] == '-' {
+        let h = Heap { strict_json: true }
+        let at: u64 = 0
+        let v = h.read_json(raw, mut at, true) ?? return .None
+        if at != raw.len { return .None }
+        let .Some((canon, _)) = canonical_scalar_key(h, v) else { return .None }
+        return .Some(.Keyed { field, canon })
+    }
+    for c in raw { if !(is_word(c) || c == '-' || c == ':' || c == '.') { return .None } }
+    .Some(.Keyed { field, canon: "s:${std.text.from_utf8_lossy(raw)}" })
 }
 
 fn parse_dot_ignore(path: str) -> Option<IgnorePattern> {
@@ -135,14 +163,31 @@ fn parse_dot_ignore(path: str) -> Option<IgnorePattern> {
             }
             if i < b.len() && b[i] == '"' {
                 let key = h.read_json(b, mut i, true) ?? return .None
-                steps.push(.Key { name: std.text.from_utf8_lossy(h.text(key)) })
+                let key_name = std.text.from_utf8_lossy(h.text(key))
+                if i < b.len() && b[i] == '=' {
+                    i += 1
+                    let step = parse_keyed_selector(move key_name, b, mut i) ?? return .None
+                    steps.push(step)
+                } else {
+                    steps.push(.Key { name: key_name })
+                }
             } else {
                 let s = i
-                while i < b.len() && is_digit(b[i]) { i += 1 }
-                if s == i { return .None }
-                let n = path[s..i].parse_u64() ?? return .None
-                if n > 4294967295 { return .None }
-                steps.push(.Index { index: n.to_u32() })
+                while i < b.len() && b[i] != ']' && b[i] != '=' { i += 1 }
+                if s == i || i >= b.len() { return .None }
+                if b[i] == '=' {
+                    let field_bytes = b.view_of()[s..i]
+                    for c in field_bytes { if !(is_word(c) || c == '-') { return .None } }
+                    let field = std.text.from_utf8_lossy(field_bytes)
+                    i += 1
+                    let step = parse_keyed_selector(move field, b, mut i) ?? return .None
+                    steps.push(step)
+                } else {
+                    for k in s..i { if !is_digit(b[k]) { return .None } }
+                    let n = path[s..i].parse_u64() ?? return .None
+                    if n > 4294967295 { return .None }
+                    steps.push(.Index { index: n.to_u32() })
+                }
             }
             if i >= b.len() || b[i] != ']' { return .None }
             i += 1
@@ -161,18 +206,36 @@ pub fn valid_ignore_path(path: str) -> bool {
 fn parse_ignore_pattern(path: str) -> Option<IgnorePattern> {
     if path.starts_with("/") { parse_pointer_ignore(path) }
     else if path.starts_with(".") { parse_dot_ignore(path) }
+    else if path.starts_with("[") { parse_dot_ignore(".$path") }
     else { .None }
+}
+
+fn keyed_matches_index(index_a: Option<u32>, index_b: Option<u32>, index: u32) -> bool {
+    match (index_a, index_b) {
+        (.Some(ia), .Some(ib)) => ia == index && ib == index,
+        (.Some(ia), .None) => ia == index,
+        (.None, .Some(ib)) => ib == index,
+        (.None, .None) => false,
+    }
 }
 
 fn step_matches(step: IgnoreStep, seg: PathSeg) -> bool {
     match step {
         .Any => true,
         .Key { name } => match seg { .Key { name: k } => k == name, _ => false },
-        .Index { index } => match seg { .Index { index: idx } => idx == index, _ => false },
+        .Index { index } => match seg {
+            .Index { index: idx } => idx == index,
+            .Keyed { index_a, index_b, .. } => keyed_matches_index(index_a, index_b, index),
+            _ => false,
+        },
         .KeyOrIndex { name, index } => match seg {
             .Key { name: k } => k == name,
             .Index { index: idx } => idx == index,
-            .Keyed { label } => label == name,
+            .Keyed { index_a, index_b, .. } => keyed_matches_index(index_a, index_b, index),
+        },
+        .Keyed { field, canon } => match seg {
+            .Keyed { field: f, canon: c, .. } => f == field && c == canon,
+            _ => false,
         },
     }
 }
@@ -235,6 +298,14 @@ fn load_diff_val(mut h: Heap, data: [u8], opts: DiffOpts) -> (Val, bool) fails {
     (v, false)
 }
 
+fn needs_key_quotes(raw: [u8]) -> bool {
+    if raw.len == 0 { return true }
+    if std.bytes.eq(raw, "true") || std.bytes.eq(raw, "false") || std.bytes.eq(raw, "null") { return true }
+    if is_digit(raw[0]) || raw[0] == '-' { return true }
+    for c in raw { if !(is_word(c) || c == '-' || c == ':' || c == '.') { return true } }
+    false
+}
+
 fn canonical_scalar_key(h: Heap, v: Val) -> Option<(str, str)> {
     match v {
         .Bool { b } => {
@@ -242,10 +313,9 @@ fn canonical_scalar_key(h: Heap, v: Val) -> Option<(str, str)> {
             .Some(("b:$s", s))
         },
         .Str { .. } => {
-            let raw = std.text.from_utf8_lossy(h.text(v))
-            let plain = !raw.is_empty()
-            for c in h.text(v) { if !(is_word(c) || c == '-' || c == ':' || c == '.') { plain = false; break } }
-            let disp = if plain { raw.clone() } else { std.json.encode(raw) }
+            let bytes = h.text(v)
+            let raw = std.text.from_utf8_lossy(bytes)
+            let disp = if needs_key_quotes(bytes) { std.json.encode(raw) } else { raw.clone() }
             .Some(("s:$raw", disp))
         },
         .Num { .. } | .Lit { .. } => {
@@ -265,23 +335,47 @@ fn canonical_scalar_key(h: Heap, v: Val) -> Option<(str, str)> {
 
 struct KeyedEntry { canon: str, disp: str, val: Val }
 
-fn index_keyed_array(mut h: Heap, arr: Val, key_field: str, base_path: str) -> (Vec<KeyedEntry>, Map<str, u64>) fails { DiffErr } {
+/// Builds a diagnostic path for `--key` errors without echoing any raw key values from user JSON.
+fn safe_error_path(segs: [PathSeg], elem_idx: Option<u32>) -> str {
+    let out: Vec<u8> = []
+    for seg in segs {
+        match seg {
+            .Key { name } => path_key(mut out, std.bytes.of_str(name)),
+            .Index { index } => {
+                if out.is_empty() { out.push('.') }
+                out.push_bytes("[$index]")
+            },
+            .Keyed { index_a, index_b, .. } => {
+                if out.is_empty() { out.push('.') }
+                let idx = index_a ?? (index_b ?? 0)
+                out.push_bytes("[key#$idx]")
+            },
+        }
+    }
+    if elem_idx is .Some(i) {
+        if out.is_empty() { out.push('.') }
+        out.push_bytes("[$i]")
+    }
+    if out.is_empty() { "." } else { std.text.from_utf8_lossy(out) }
+}
+
+fn index_keyed_array(mut h: Heap, arr: Val, key_field: str, segs: [PathSeg]) -> (Vec<KeyedEntry>, Map<str, u64>) fails { DiffErr } {
     let entries: Vec<KeyedEntry> = []
     let index: Map<str, u64> = Map.new()
     let n = h.len(arr)
     for i in 0..n {
         let elem = h.at(arr, i)
         if !(elem is .Obj { .. }) {
-            fail DiffErr.MissingKey { path: "$base_path[$i]", key: key_field.clone() }
+            fail DiffErr.MissingKey { path: safe_error_path(segs, .Some(i)), key: key_field.clone() }
         }
         let .Some(kv) = h.field(elem, key_field) else {
-            fail DiffErr.MissingKey { path: "$base_path[$i]", key: key_field.clone() }
+            fail DiffErr.MissingKey { path: safe_error_path(segs, .Some(i)), key: key_field.clone() }
         }
         let .Some((canon, disp)) = canonical_scalar_key(h, kv) else {
-            fail DiffErr.MissingKey { path: "$base_path[$i]", key: key_field.clone() }
+            fail DiffErr.MissingKey { path: safe_error_path(segs, .Some(i)), key: key_field.clone() }
         }
         if index.contains(canon) {
-            fail DiffErr.DuplicateKey { path: base_path.clone(), key: key_field.clone() }
+            fail DiffErr.DuplicateKey { path: safe_error_path(segs, .None), key: key_field.clone() }
         }
         let pos = entries.len()
         entries.push(KeyedEntry { canon: canon.clone(), disp, val: elem })
@@ -290,10 +384,78 @@ fn index_keyed_array(mut h: Heap, arr: Val, key_field: str, base_path: str) -> (
     (entries, index)
 }
 
-fn array_has_objects(mut h: Heap, a: Val, b: Val) -> bool {
-    for i in 0..h.len(a) { if h.at(a, i) is .Obj { .. } { return true } }
-    for i in 0..h.len(b) { if h.at(b, i) is .Obj { .. } { return true } }
+fn array_has_any_object(mut h: Heap, arr: Val) -> bool {
+    for i in 0..h.len(arr) { if h.at(arr, i) is .Obj { .. } { return true } }
     false
+}
+
+fn array_has_objects(mut h: Heap, a: Val, b: Val) -> bool {
+    array_has_any_object(mut h, a) || array_has_any_object(mut h, b)
+}
+
+struct ValidateItem { val: Val, segs: Vec<PathSeg> }
+
+fn clone_segs(segs: [PathSeg]) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.with_capacity(segs.len)
+    for s in segs {
+        out.push(match s {
+            .Key { name } => .Key { name: name.clone() },
+            .Index { index } => .Index { index },
+            .Keyed { field, canon, index_a, index_b } => .Keyed { field: field.clone(), canon: canon.clone(), index_a, index_b },
+        })
+    }
+    out
+}
+
+/// Validates every object array inside an added, removed, or type-changed subtree under `--key`.
+fn validate_keyed_subtree(mut h: Heap, root: Val, key_field: str, base_segs: [PathSeg], patterns: [IgnorePattern]) fails { DiffErr } {
+    let stack: Vec<ValidateItem> = [ValidateItem { val: root, segs: clone_segs(base_segs) }]
+    while !stack.is_empty() {
+        let item = stack.pop() ?? break
+        if !item.segs.is_empty() && is_ignored(item.segs, patterns) { continue }
+        match item.val {
+            .Obj { .. } => {
+                let i = h.len(item.val)
+                while i > 0 {
+                    i -= 1
+                    let (k, v) = h.entry(item.val, i)
+                    if v is .Obj { .. } || v is .Arr { .. } {
+                        let name = std.text.from_utf8_lossy(h.text(k))
+                        stack.push(ValidateItem { val: v, segs: with_seg(item.segs, .Key { name }) })
+                    }
+                }
+            },
+            .Arr { .. } => {
+                if array_has_any_object(mut h, item.val) {
+                    let (entries, _) = index_keyed_array(mut h, item.val, key_field, item.segs)?
+                    let i = entries.len()
+                    while i > 0 {
+                        i -= 1
+                        let e = entries[i]
+                        stack.push(ValidateItem {
+                            val: e.val,
+                            segs: with_seg(item.segs, .Keyed {
+                                field: key_field.clone(),
+                                canon: e.canon.clone(),
+                                index_a: .Some(i.to_u32()),
+                                index_b: .None,
+                            }),
+                        })
+                    }
+                } else {
+                    let i = h.len(item.val)
+                    while i > 0 {
+                        i -= 1
+                        let elem = h.at(item.val, i)
+                        if elem is .Obj { .. } || elem is .Arr { .. } {
+                            stack.push(ValidateItem { val: elem, segs: with_seg(item.segs, .Index { index: i }) })
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
 }
 
 enum WorkItem {
@@ -318,14 +480,7 @@ fn child_keyed_path(base: str, key_field: str, disp: str) -> str {
 }
 
 fn with_seg(segs: [PathSeg], move seg: PathSeg) -> Vec<PathSeg> {
-    let out: Vec<PathSeg> = Vec.with_capacity(segs.len + 1)
-    for s in segs {
-        out.push(match s {
-            .Key { name } => .Key { name: name.clone() },
-            .Index { index } => .Index { index },
-            .Keyed { label } => .Keyed { label: label.clone() },
-        })
-    }
+    let out = clone_segs(segs)
     out.push(move seg)
     out
 }
@@ -353,10 +508,12 @@ fn diff_loaded(mut h: Heap, old: Val, new: Val, key_field: Option<str>, patterns
                 if !segs.is_empty() && is_ignored(segs, patterns) { continue }
                 match (before, after) {
                     (.None, .Some(b)) => {
+                        if key_field is .Some(kf) { validate_keyed_subtree(mut h, b, kf, segs, patterns)? }
                         changes.push(DiffChange { kind: "added", path, new_json: .Some(h.show(b)) })
                         added_count += 1
                     },
                     (.Some(a), .None) => {
+                        if key_field is .Some(kf) { validate_keyed_subtree(mut h, a, kf, segs, patterns)? }
                         changes.push(DiffChange { kind: "removed", path, old_json: .Some(h.show(a)) })
                         removed_count += 1
                     },
@@ -394,26 +551,44 @@ fn diff_loaded(mut h: Heap, old: Val, new: Val, key_field: Option<str>, patterns
                     },
                     (.Some(a), .Some(b)) if a is .Arr { .. } && b is .Arr { .. } => {
                         if key_field is .Some(kf) && array_has_objects(mut h, a, b) {
-                            let (ea, ma) = index_keyed_array(mut h, a, kf, path)?
-                            let (eb, mb) = index_keyed_array(mut h, b, kf, path)?
+                            let (ea, ma) = index_keyed_array(mut h, a, kf, segs)?
+                            let (eb, mb) = index_keyed_array(mut h, b, kf, segs)?
                             let children: Vec<WorkItem> = []
-                            for entry_a in ea {
+                            for idx_a in 0..ea.len() {
+                                let entry_a = ea[idx_a]
                                 let p = child_keyed_path(path, kf, entry_a.disp)
-                                let s = with_seg(segs, .Keyed { label: entry_a.disp.clone() })
                                 if mb.get_view(entry_a.canon) is .Some(idx_b) {
                                     let val_b = eb[idx_b].val
+                                    let s = with_seg(segs, .Keyed {
+                                        field: kf.clone(),
+                                        canon: entry_a.canon.clone(),
+                                        index_a: .Some(idx_a.to_u32()),
+                                        index_b: .Some(idx_b.to_u32()),
+                                    })
                                     children.push(.KeyedStart {
                                         before: entry_a.val, after: val_b,
                                         path: p, segs: s, count_unchanged,
                                     })
                                 } else {
+                                    let s = with_seg(segs, .Keyed {
+                                        field: kf.clone(),
+                                        canon: entry_a.canon.clone(),
+                                        index_a: .Some(idx_a.to_u32()),
+                                        index_b: .None,
+                                    })
                                     children.push(.Compare { before: .Some(entry_a.val), after: .None, path: p, segs: s, count_unchanged })
                                 }
                             }
-                            for entry_b in eb {
+                            for idx_b in 0..eb.len() {
+                                let entry_b = eb[idx_b]
                                 if ma.contains(entry_b.canon) { continue }
                                 let p = child_keyed_path(path, kf, entry_b.disp)
-                                let s = with_seg(segs, .Keyed { label: entry_b.disp.clone() })
+                                let s = with_seg(segs, .Keyed {
+                                    field: kf.clone(),
+                                    canon: entry_b.canon.clone(),
+                                    index_a: .None,
+                                    index_b: .Some(idx_b.to_u32()),
+                                })
                                 children.push(.Compare { before: .None, after: .Some(entry_b.val), path: p, segs: s, count_unchanged })
                             }
                             while !children.is_empty() {
@@ -439,6 +614,10 @@ fn diff_loaded(mut h: Heap, old: Val, new: Val, key_field: Option<str>, patterns
                         }
                     },
                     (.Some(a), .Some(b)) => {
+                        if key_field is .Some(kf) {
+                            if a is .Obj { .. } || a is .Arr { .. } { validate_keyed_subtree(mut h, a, kf, segs, patterns)? }
+                            if b is .Obj { .. } || b is .Arr { .. } { validate_keyed_subtree(mut h, b, kf, segs, patterns)? }
+                        }
                         if h.equal(a, b) {
                             if count_unchanged { unchanged_count += 1 }
                         } else {

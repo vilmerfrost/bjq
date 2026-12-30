@@ -138,8 +138,9 @@ $ bjq --diff before.json after.json --key id --ignore .elapsed_ms --json --exit-
 - **Keyed array diff (`--key FIELD`):** Aligns arrays of objects by `FIELD` regardless of element order, reporting `added`,
   `removed`, per-field `changed` (`old`/`new`), and `unchanged_count`. Non-object arrays still compare by index. Missing,
   non-scalar or duplicate keys fail closed with exit 5.
-- **Ignore paths (`--ignore PATH`, repeatable):** Accepts dotpaths (`.elapsed_ms`, `.meta.ts`, `.items[*].ts`, `..pid`) and
-  JSON Pointers (`/meta/ts`, `/items/*/ts`).
+- **Ignore paths (`--ignore PATH`, repeatable):** Accepts dotpaths (`.elapsed_ms`, `.meta.ts`, `.items[*].ts`, `..pid`),
+  keyed selectors (`[id=1].n`, `[id="1"].n`), and JSON Pointers (`/meta/ts`, `/items/*/ts`). Under `--key`, numeric
+  indices (`/1/n`, `[1].n`) match positional array indices, `/*` / `[*]` matches all rows, and `[field=val]` matches by key.
 - **Handle envelopes (`--handle`):** Valid `bsafe.handle.HandleEnvelope` inputs are automatically extracted to their
   `payload_json`; pass `--handle` to require valid envelopes and reject tampered tags or plain JSON with exit 5.
 - **MCP responses (`--unwrap-mcp`):** Unwraps `result.content[0].text` JSON in memory before comparing.

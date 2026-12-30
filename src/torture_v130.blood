@@ -95,6 +95,46 @@ fn diff_keyed_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { s
     c.put("missing.json", r#"[{"name":"no-id","secret":"SECRET"}]"#)?
     let miss = c.bjq(["--diff", "missing.json", "one.json", "--key", "id", "--json"], "")?
     c.expect(miss.code == 5 && miss.out == "" && miss.err.contains("missing") && !miss.err.contains("SECRET"), "missing key gave ${miss.code} ${miss.err}")
+
+    // Blocker 1 regression: /1/n and [1].n match positional index 1, NOT key id=1; [*] and [id=1] work
+    c.put("pos_a.json", r#"[{"id":1,"n":1},{"id":2,"n":3}]"#)?
+    c.put("pos_b.json", r#"[{"id":1,"n":2},{"id":2,"n":3}]"#)?
+    let pos_ptr = c.bjq(["--diff", "pos_a.json", "pos_b.json", "--key", "id", "--ignore", "/1/n", "--json"], "")?
+    c.expect(pos_ptr.code == 1 && pos_ptr.err == "" && pos_ptr.out.contains("\"equal\":false"), "Blocker 1 /1/n gave ${pos_ptr.code} ${pos_ptr.out}${pos_ptr.err}")
+    let pos_idx = c.bjq(["--diff", "pos_a.json", "pos_b.json", "--key", "id", "--ignore", "[1].n", "--json"], "")?
+    c.expect(pos_idx.code == 1 && pos_idx.out.contains("\"equal\":false"), "Blocker 1 [1].n gave ${pos_idx.code} ${pos_idx.out}")
+    let pos_key = c.bjq(["--diff", "pos_a.json", "pos_b.json", "--key", "id", "--ignore", "[id=1].n", "--json"], "")?
+    c.expect(pos_key.code == 0 && pos_key.out.contains("\"equal\":true"), "Blocker 1 [id=1].n gave ${pos_key.code} ${pos_key.out}${pos_key.err}")
+    let pos_all = c.bjq(["--diff", "pos_a.json", "pos_b.json", "--key", "id", "--ignore", "/*/n", "--json"], "")?
+    c.expect(pos_all.code == 0 && pos_all.out.contains("\"equal\":true"), "Blocker 1 /*/n gave ${pos_all.code} ${pos_all.out}${pos_all.err}")
+
+    // Polish 6b: numeric 1 vs string "1" render distinctly ([id=1] vs [id="1"])
+    c.put("ty_a.json", r#"[{"id":1,"v":"a"},{"id":"1","v":"b"}]"#)?
+    c.put("ty_b.json", r#"[{"id":1,"v":"a2"},{"id":"1","v":"b2"}]"#)?
+    let ty_r = c.bjq(["--diff", "ty_a.json", "ty_b.json", "--key", "id", "--json"], "")?
+    c.expect(ty_r.code == 1 && ty_r.err == "", "typed key diff gave ${ty_r.code} ${ty_r.err}")
+    c.gives(["-c", "[.changes[].path]"], ty_r.out, "[\".[id=1].v\",\".[id=\\\"1\\\"].v\"]\n")?
+
+    // Blocker 2 regression: nested missing key AND duplicate key containing SECRET_QA exit 5 with 0 occurrences of SECRET_QA
+    c.put("sec_a.json", r#"[{"id":"SECRET_QA","rows":[{}]}]"#)?
+    c.put("sec_b.json", r#"[{"id":"SECRET_QA","rows":[]}]"#)?
+    let sec_miss = c.bjq(["--diff", "sec_a.json", "sec_b.json", "--key", "id"], "")?
+    c.expect(sec_miss.code == 5 && sec_miss.out == "" && !sec_miss.err.contains("SECRET_QA"), "Blocker 2 nested miss leaked: ${sec_miss.code} ${sec_miss.err}")
+    c.put("sec_dup.json", r#"[{"id":"SECRET_QA","rows":[{"id":"SECRET_QA"},{"id":"SECRET_QA"}]}]"#)?
+    let sec_dup = c.bjq(["--diff", "sec_dup.json", "sec_b.json", "--key", "id"], "")?
+    c.expect(sec_dup.code == 5 && sec_dup.out == "" && !sec_dup.err.contains("SECRET_QA"), "Blocker 2 nested dup leaked: ${sec_dup.code} ${sec_dup.err}")
+
+    // Blocker 3 regression: added/removed arrays validate --key (duplicate, missing, non-scalar) with exit 5 and zero secret echo
+    c.put("empty_obj.json", "{}")?
+    c.put("add_dup.json", r#"{"rows":[{"id":"SECRET_QA"},{"id":"SECRET_QA"}]}"#)?
+    c.put("add_miss.json", r#"{"rows":[{"note":"SECRET_QA"}]}"#)?
+    c.put("add_nonscalar.json", r#"{"rows":[{"id":{"k":"SECRET_QA"}}]}"#)?
+    for bad_sub in ["add_dup.json", "add_miss.json", "add_nonscalar.json"] {
+        let added_r = c.bjq(["--diff", "empty_obj.json", bad_sub.clone(), "--key", "id", "--json"], "")?
+        c.expect(added_r.code == 5 && added_r.out == "" && !added_r.err.contains("SECRET_QA"), "Blocker 3 added $bad_sub gave ${added_r.code} ${added_r.out}${added_r.err}")
+        let rem_r = c.bjq(["--diff", bad_sub.clone(), "empty_obj.json", "--key", "id", "--json"], "")?
+        c.expect(rem_r.code == 5 && rem_r.out == "" && !rem_r.err.contains("SECRET_QA"), "Blocker 3 removed $bad_sub gave ${rem_r.code} ${rem_r.out}${rem_r.err}")
+    }
 }
 
 fn mcp_project_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -141,10 +181,51 @@ fn mcp_project_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { 
     c.expect(std.sys.Fs.list(tmp_dir)?.is_empty(), "temp file created in TMPDIR during in-memory projection")
     for e in std.sys.Fs.list(c.dir)? { c.expect(!e.name.starts_with(".bjq-"), "leftover .bjq-* temp file: ${e.name}") }
 
-    // Malformed MCP inner JSON fails closed (exit 5) without secret echo
-    let bad_mcp = r#"{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"{\"token\":\"SECRET\""}]}}"#
-    let fail_mcp = c.bjq(["--project", "."], bad_mcp)?
-    c.expect(fail_mcp.code == 5 && fail_mcp.out == "" && !fail_mcp.err.contains("SECRET"), "broken MCP text gave ${fail_mcp.code} ${fail_mcp.err}")
+    // Malformed MCP inner JSON fails closed (exit 5) without secret echo (Blocker 4: 01, NaN, +2, 1., trailing, truncated)
+    let bad_mcp_inputs: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"{\"token\":\"SECRET_QA\""}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":01,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":NaN,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":+2,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":1.,\"note\":\"SECRET_QA\"}"}]}}"#,
+        r#"{"result":{"content":[{"text":"{\"n\":1,\"note\":\"SECRET_QA\"} trailing"}]}}"#,
+    ]
+    for bad_in in bad_mcp_inputs {
+        for cmd_line in [
+            "--project .",
+            "--unwrap-mcp .",
+            "mcp .",
+            "--recipe blood-receipt --unwrap-mcp",
+            "--require .n --unwrap-mcp",
+            "--schema --unwrap-mcp",
+        ] {
+            let fr = c.bjq(cmd_line.split(" "), bad_in)?
+            c.expect(fr.code == 5 && fr.out == "" && !fr.err.contains("SECRET_QA"), "Blocker 4 $cmd_line gave ${fr.code} ${fr.out}${fr.err}")
+        }
+    }
+
+    // Blocker 5 regression: --project and bjq mcp match standard bjq semantics (input_filename, now, halt, inputs, -n)
+    c.put("q.json", "{\"a\":1}\n{\"a\":2}\n")?
+    let p_fn = c.bjq(["--project", "input_filename", "q.json"], "")?
+    let s_fn = c.bjq(["-c", "input_filename", "q.json"], "")?
+    c.expect(p_fn.code == 0 && p_fn.out == s_fn.out && p_fn.out == "\"q.json\"\n\"q.json\"\n", "Blocker 5 input_filename gave ${p_fn.code} ${p_fn.out}${p_fn.err}")
+
+    let p_now = c.bjq(["--project", "now", "q.json"], "")?
+    c.expect(p_now.code == 0 && p_now.err == "" && !p_now.out.is_empty(), "Blocker 5 now gave ${p_now.code} ${p_now.out}${p_now.err}")
+
+    let p_halt = c.bjq(["--project", "halt", "q.json"], "")?
+    c.expect(p_halt.code == 0 && p_halt.out == "" && p_halt.err == "", "Blocker 5 halt gave ${p_halt.code} ${p_halt.out}${p_halt.err}")
+
+    let p_inputs = c.bjq(["--project", "inputs", "q.json"], "")?
+    let s_inputs = c.bjq(["-c", "inputs", "q.json"], "")?
+    c.expect(p_inputs.code == 0 && p_inputs.out == s_inputs.out && p_inputs.out == "{\"a\":2}\n", "Blocker 5 inputs gave ${p_inputs.code} ${p_inputs.out}${p_inputs.err}")
+
+    let m_null = c.bjq(["mcp", "-n", ".", "q.json"], "")?
+    let s_null = c.bjq(["-c", "-n", ".", "q.json"], "")?
+    c.expect(m_null.code == 0 && m_null.out == s_null.out && m_null.out == "null\n", "Blocker 5 mcp -n gave ${m_null.code} ${m_null.out}${m_null.err}")
+
+    let p_null = c.bjq(["--project", "-n", ".", "q.json"], "")?
+    c.expect(p_null.code == 0 && p_null.out == "null\n", "Blocker 5 --project -n gave ${p_null.code} ${p_null.out}${p_null.err}")
 
     // Conflicting flags fail closed (exit 2) and fenced file fails closed (exit 3)
     c.refuses(2, "--unwrap-mcp", ["--unwrap-mcp", "--toml", "."])?

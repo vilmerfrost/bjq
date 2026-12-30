@@ -7,6 +7,7 @@ pub enum ProjectErr {
     BadFilter { why: str },
     BadInput { why: str },
     Runtime { why: str },
+    NeedsHost,
 }
 
 /// Unwraps JSON-RPC / MCP tool responses (`result.content[0].text` or `content[0].text`)
@@ -30,6 +31,8 @@ pub fn unwrap_mcp_val(v: Val, mut h: Heap) -> Val fails { BadJson } {
     if at >= raw.len() { return v }
     let looks_structured = raw[at] == '{' || raw[at] == '['
     let marks = (h.bytes.len(), h.slots.len(), h.nodes.len(), h.tabs.len())
+    let prev_strict = h.strict_json
+    h.strict_json = true
     let parsed = try {
         let inner = h.read_json(raw, mut at, true)?
         skip_space(raw, mut at)
@@ -37,6 +40,7 @@ pub fn unwrap_mcp_val(v: Val, mut h: Heap) -> Val fails { BadJson } {
         Option.Some(inner)
     } catch {
         BadJson { at: err_at, .. } => {
+            h.strict_json = prev_strict
             h.bytes.truncate(marks.0)
             h.slots.truncate(marks.1)
             h.nodes.truncate(marks.2)
@@ -45,6 +49,7 @@ pub fn unwrap_mcp_val(v: Val, mut h: Heap) -> Val fails { BadJson } {
             Option<Val>.None
         },
     }
+    h.strict_json = prev_strict
     parsed ?? v
 }
 
@@ -53,14 +58,26 @@ pub fn resolve_project_filter(expr_or_recipe: str) -> str {
     recipe_filter(expr_or_recipe) ?? expr_or_recipe.clone()
 }
 
+fn program_needs_host(prog: Program) -> bool {
+    if !prog.env_sites.is_empty() { return true }
+    for op in prog.code {
+        if op is .Ask { .. } { return true }
+    }
+    false
+}
+
 /// Pure in-memory JSON/JSONL projection (ZERO temp files, ZERO filesystem/host capabilities).
 /// Accepts either a recipe name (e.g. `blood-receipt`) or any jq filter expression.
 pub fn project_jsonl(input: [u8], expr_or_recipe: str, unwrap_mcp: bool) -> Vec<str> fails { ProjectErr } {
     if !std.bytes.is_valid_utf8(input) { fail ProjectErr.BadInput { why: "invalid UTF-8" } }
     let filter = resolve_project_filter(expr_or_recipe)
     let h = Heap.new()
+    let (kp, kn) = (h.str("positional"), h.str("named"))
+    let args_val = h.object_of([kp, h.array([]), kn, h.object()])
+    let globals: Vec<(str, Val)> = [("ARGS", args_val)]
     let src = std.bytes.of_str(filter)
-    let prog = try { compile(src, [], mut h)? } catch { e => fail ProjectErr.BadFilter { why: filter_error(src, e) } }
+    let prog = try { compile(src, globals, mut h)? } catch { e => fail ProjectErr.BadFilter { why: filter_error(src, e) } }
+    if program_needs_host(prog) { fail ProjectErr.NeedsHost }
     h.freeze()
     let m = Machine.new(move prog)
     let style = Style { ascii: true, ..COMPACT }
@@ -94,7 +111,7 @@ pub fn project_jsonl(input: [u8], expr_or_recipe: str, unwrap_mcp: bool) -> Vec<
                     let why = if x is .Str { .. } { std.text.from_utf8_lossy(h.text(x)) } else { h.show(x) }
                     fail ProjectErr.Runtime { why }
                 },
-                .Ask { .. } => fail ProjectErr.Runtime { why: "in-memory projection does not support interactive host operations" },
+                .Ask { .. } => fail ProjectErr.NeedsHost,
                 .Done => break,
             }
         }
@@ -103,9 +120,14 @@ pub fn project_jsonl(input: [u8], expr_or_recipe: str, unwrap_mcp: bool) -> Vec<
 }
 
 /// Fast in-memory single-file path for `--project` on small JSON/MCP files (<= 1 MiB).
-/// Returns `.None` to fall back to the streaming `query` engine for stdin, large files, or extra flags.
+/// Only runs when 100% semantically identical to full `query(o)` evaluation; otherwise returns
+/// `.None` to fall back to the streaming `query` engine (e.g. `-n`, `input_filename`, `inputs`,
+/// `now`, `halt`, `$ENV`, custom formatting, streaming, or multi-file inputs).
 pub fn try_project_fast(o: Options) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if o.command != Command.Project || o.jsonl_stream || o.slurp || o.raw || o.status || !o.named.is_empty() { return .None }
+    if o.command != Command.Project || o.jsonl_stream || o.slurp || o.raw || o.nul || o.join ||
+        o.status || o.no_input || o.unbuffered || o.raw_input || o.filter_file.is_some() ||
+        !o.named.is_empty() || !o.positional.is_empty() { return .None }
+    if o.style.sort || !o.style.ascii || o.style.indent != 0 || o.style.tab { return .None }
     if o.files.len() != 1 || o.files[0] == "-" { return .None }
     let .Some(expr) = o.filter else { return .None }
     let data = try { read_file(o.files[0])? } catch {
@@ -114,9 +136,8 @@ pub fn try_project_fast(o: Options) -> Option<u8> needs { std.sys.Fs, std.sys.St
     }
     if data.len() > 1_048_576 { return .None }
     let lines = try { project_jsonl(data, expr, o.unwrap_mcp)? } catch {
+        ProjectErr.NeedsHost | ProjectErr.Runtime { .. } | ProjectErr.BadInput { .. } => return .None,
         ProjectErr.BadFilter { why } => { complain(": $why"); return .Some(3) },
-        ProjectErr.BadInput { why } => { complain(": $why"); return .Some(5) },
-        ProjectErr.Runtime { why } => { complain(": $why"); return .Some(5) },
     }
     let out: Vec<u8> = []
     for line in lines { out.push_bytes(line); out.push('\n') }
@@ -125,12 +146,7 @@ pub fn try_project_fast(o: Options) -> Option<u8> needs { std.sys.Fs, std.sys.St
 }
 
 fn ArgReader.parse_project(mut r: ArgReader) -> Options fails { Usage } {
-    let o = Options { command: .Project, unwrap_mcp: true, style: Style { ascii: true, ..COMPACT } }
-    if r.at < r.args.len() && (r.args[r.at] == "--help" || r.args[r.at] == "-h") { return Options { command: .Help } }
-    let expr = r.take("--project", "a jq filter or recipe name")?
-    if expr.is_empty() { fail Usage { why: "--project needs a non-empty filter or recipe name" } }
-    if expr.starts_with("--") || is_short(expr) { fail Usage { why: "unknown flag ${flag_name(expr)} for --project" } }
-    o.filter = .Some(resolve_project_filter(expr))
+    let o = Options { command: .Project, unwrap_mcp: true, syntax: .Json, style: Style { ascii: true, ..COMPACT } }
     let flags = true
     while r.at < r.args.len() {
         let a = r.args[r.at].clone()
@@ -141,8 +157,11 @@ fn ArgReader.parse_project(mut r: ArgReader) -> Options fails { Usage } {
         if flags && a == "--unwrap-mcp" { o.unwrap_mcp = true; continue }
         if flags && a == "--jsonl-stream" { o.jsonl_stream = true; o.unbuffered = true; o.syntax = .Json; continue }
         if flags && a == "--unbuffered" { o.unbuffered = true; continue }
+        if flags && (a == "-n" || a == "--null-input") { o.no_input = true; continue }
         if flags && (a == "-r" || a == "--raw-output") { o.raw = true; continue }
         if flags && (a == "-c" || a == "--compact-output") { o.style = Style { ascii: true, ..COMPACT }; continue }
+        if flags && (a == "-S" || a == "--sort-keys") { o.style.sort = true; continue }
+        if flags && (a == "-a" || a == "--ascii-output") { o.style.ascii = true; continue }
         if flags && (a == "-s" || a == "--slurp") { o.slurp = true; continue }
         if flags && (a == "-e" || a == "--exit-status") { o.status = true; continue }
         if flags && a == "--json" { o.syntax = .Json; continue }
@@ -158,18 +177,27 @@ fn ArgReader.parse_project(mut r: ArgReader) -> Options fails { Usage } {
             o.named.push(Named { name, text, how: .Json })
             continue
         }
-        if flags && a.starts_with("-") && a != "-" {
-            fail Usage { why: "unexpected flag ${flag_name(a)} for --project" }
+        if flags && (a.starts_with("--") || is_short(a)) {
+            fail Usage { why: "unknown flag ${flag_name(a)} for --project" }
         }
-        o.files.push(a)
+        if o.filter.is_none() {
+            if a.is_empty() { fail Usage { why: "--project needs a non-empty filter or recipe name" } }
+            o.filter = .Some(resolve_project_filter(a))
+        } else {
+            if flags && a.starts_with("-") && a != "-" {
+                fail Usage { why: "unexpected flag ${flag_name(a)} for --project" }
+            }
+            o.files.push(a)
+        }
     }
+    if o.filter.is_none() { fail Usage { why: "--project needs a jq filter or recipe name" } }
     o
 }
 
 /// `bjq mcp ...`: delegates to --project, --diff, --recipe, --require, --schema, or filter with --unwrap-mcp enabled.
 fn ArgReader.parse_mcp(mut r: ArgReader) -> Options fails { Usage } {
     if r.at >= r.args.len() {
-        return Options { command: .Project, filter: .Some("."), unwrap_mcp: true, style: Style { ascii: true, ..COMPACT } }
+        return Options { command: .Project, filter: .Some("."), unwrap_mcp: true, syntax: .Json, style: Style { ascii: true, ..COMPACT } }
     }
     let first = r.args[r.at]
     if first == "-h" || first == "--help" { return Options { command: .Help } }
@@ -192,6 +220,7 @@ fn ArgReader.parse_mcp(mut r: ArgReader) -> Options fails { Usage } {
     }
     if o.command == Command.Query {
         o.command = .Project
+        if o.syntax == Syntax.Auto { o.syntax = .Json }
         if o.filter is .Some(f) { o.filter = .Some(resolve_project_filter(f)) }
         if !o.style_set { o.style = Style { ascii: true, ..COMPACT } }
     }

@@ -276,11 +276,13 @@ pub const HELP: str = "bjq 1.3.0 - query, summarize, diff, project and edit JSON
                                      --max-depth N limits nesting (default 6)
   bjq --diff A B [FLAGS]             compare JSON values (files, '-' stdin, or HandleEnvelopes)
                                      --key FIELD aligns object arrays by key field
-                                     --ignore PATH (repeatable) ignores .dotpath or /json/pointer
+                                     --ignore PATH (repeatable) ignores .dotpath, [k=v] or /pointer
                                      --handle requires valid bsafe.handle.HandleEnvelope inputs
                                      --unwrap-mcp unwraps MCP result.content[0].text JSON first
-                                     --summary, --json, --exit-code emit structured summary
-                                     Exit 0 equal, 1 different, 2 usage, 3 fenced, 5 parse/key error.
+                                     Plain --diff A B --json prints [{kind,path}]; add --summary,
+                                     --exit-code, --key, --ignore, --handle, --unwrap-mcp, '-' or
+                                     HandleEnvelopes for structured diff output ({equal,changes,...}).
+                                     Exit 0 equal, 1 diff, 2 usage/plain parse, 3 fenced, 5 structured parse/key.
                                      Use --diff -- A B for literal filenames.
   bjq schema FILE... [--max-depth N] [--json]
                                      summarize files together (- reads stdin)
