@@ -35,7 +35,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `toml_edit.blood`, `yaml_edit.blood` | Those changes applied to the text of a file. Pure |
 | `edit.blood` | `-i`: the folder lock, the temporary file, the rename. The only code that writes |
 | `diagnostic.blood`, `preview.blood` | Builtin hints and unified diffs |
-| `parity.blood`, `torture.blood`, `torture_v101.blood`, `torture_v110.blood` | 379 recorded jq cases and the torture suite |
+| `parity.blood`, `torture.blood`, `torture_v101.blood`, `torture_v110.blood` | 387 recorded jq cases and the torture suite |
 
 ## Rules for changes
 
@@ -63,11 +63,11 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                        # 0 findings, 49/49
+blood check && blood lint && blood test                        # 0 findings, 50/50
 blood build --release -o ./bjq && ./bjq torture-check --all    # 47/47
 # Linux release build for the 4096 KiB streaming check
 blood build --release --opt s --lto full -o ./bjq && ./bjq torture-check --all
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 
-With `jq` on the `PATH`, the suite also compares it with the record. Linux needs `clang` and `lld`.
+The suite compares the record with jq on `PATH` when available. It skips the bloodtools jq shim. Linux needs `clang` and `lld`.

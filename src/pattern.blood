@@ -56,16 +56,23 @@ fn after_regex_class(source: str, start: u64) -> u64 {
     i
 }
 
-/// The pattern already compiled. Track only the mode at its end, restoring
-/// the enclosing mode after both ordinary groups and scoped flag groups.
-fn extended_at_end(source: str, initial: bool) -> bool {
+/// Close a literal span or end an extended-mode comment before the
+/// longest-match assertion. Groups restore their enclosing flag settings.
+fn longest_suffix(source: str, initial: bool) -> str {
     let extended = initial
     let outer: Vec<bool> = []
     let i: u64 = 0
     while i < source.len() {
         let c = source.byte(i)
         i += 1
-        if c == '\\' { i += 1; continue }
+        if c == '\\' {
+            if i < source.len() && source.byte(i) == 'Q' {
+                // Even a preceding backslash cannot escape the first literal \E.
+                let end = source.find_from("\\E", i + 1) ?? return "\\E"
+                i = end + 2
+            } else { i += 1 }
+            continue
+        }
         if c == '#' && extended {
             while i < source.len() && source.byte(i) != '\n' { i += 1 }
         } else if c == '[' {
@@ -103,7 +110,7 @@ fn extended_at_end(source: str, initial: bool) -> bool {
             outer.push(extended)
         }
     }
-    extended
+    if extended { "\n" } else { "" }
 }
 
 /// Lookaround and backreferences need PCRE. For each possible end, an
@@ -119,8 +126,7 @@ fn Pattern.longest_pcre(mut p: Pattern, hay: [u8], from: u64) -> Option<Vec<Opti
     let opts = regex.PcreOptions { case_insensitive: p.flags.contains("i"), dot_all: p.flags.contains("m") || p.flags.contains("p") }
     let extended = p.flags.contains("x")
     let body = if extended { "(?x)${p.source}" } else { p.source.clone() }
-    // Terminate a trailing comment only where a newline cannot be literal.
-    if extended_at_end(p.source, extended) { body.push("\n") }
+    body.push(longest_suffix(p.source, extended))
     while end > first.lo && (end - first.lo > size || (end - first.lo == size && earliest > first.lo)) {
         let re = regex.compile_pcre_with("(?:$body)(?=(?s:.{$tail})\\z)", opts)?
         if re.try_captures_at(hay, from)? is .Some(groups) {

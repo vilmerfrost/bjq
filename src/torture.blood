@@ -717,7 +717,10 @@ fn speed(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoEr
 fn find_jq() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
         let path = "$dir/jq"
-        if dir.starts_with("/") && std.sys.Fs.exists(path)? { return path }
+        if !dir.starts_with("/") || !std.sys.Fs.exists(path)? { continue }
+        // The bloodtools jq shim can run bjq itself and invalidate the comparison.
+        if dir.ends_with("/bloodtools/shims") || std.sys.Fs.resolve(path)?.ends_with("/bloodtools") { continue }
+        return path
     }
     ""
 }

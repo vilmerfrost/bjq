@@ -385,5 +385,13 @@ const PARITY: str = r###"
 {"g":"regex","a":["-nc","[\"(?x)a(?=b)|(?-x)ab\",\"(?x)a(?=b) # c\\n|(?-x)ab\",\"(?x:a(?=b) # c\\n)|ab\",\"(?:(?x)a(?=b))|ab\"]|map(. as $re|\"ab\"|match($re;\"l\").string)"],"o":"[\"ab\",\"ab\",\"ab\",\"ab\"]\n","c":0}
 {"g":"regex","a":["-nc","[\"(?x)a(?=b)|ab # (?-x)\",\"a(?=b)|[(?x)]|ab\",\"a(?=b)|[[:digit:](?x)]|ab\",\"(?x)a(?=b)|ab\\\\#?(?-x)\",\"(?x)a(?=b)|ab[#]?(?-x)\",\"(?x)a(?=b)|(?-x:ab) # c\"]|map(. as $re|\"ab\"|match($re;\"l\").string)"],"o":"[\"ab\",\"ab\",\"ab\",\"ab\",\"ab\",\"ab\"]\n","c":0}
 {"g":"regex","a":["-nc","\"ab\"|match(\"a(?=b)|(?-x)ab\";\"lx\").string"],"o":"\"ab\"\n","c":0}
+{"g":"regex","a":["-nc","\"(?x)ab # literal\"|match(\"\\\\Q(?x)\\\\Ea(?=b)|\\\\Q(?x)\\\\Eab # literal\";\"l\").string"],"o":"\"(?x)ab # literal\"\n","c":0}
+{"g":"regex","a":["-nc","\"a(?-x)b\"|match(\"(?x)a(?=\\\\()|a\\\\Q(?-x)\\\\Eb # comment\";\"l\").string"],"o":"\"a(?-x)b\"\n","c":0}
+{"g":"regex","a":["-nc","\"[ab\"|match(\"\\\\Q[\\\\E(?x)a(?=b)|\\\\Q[\\\\Eab # comment\";\"l\").string"],"o":"\"[ab\"\n","c":0}
+{"g":"regex","a":["-nc","\"(ab\"|match(\"(?x)(?:\\\\Q(\\\\Ea(?=b)(?-x)|\\\\Q(\\\\Eab) # comment\";\"l\").string"],"o":"\"(ab\"\n","c":0}
+{"g":"regex","a":["-nc","\")ab\"|match(\"(?x)(?:\\\\Q)\\\\Ea(?=b)|\\\\Q)\\\\E(?-x)ab) # comment\";\"l\").string"],"o":"\")ab\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|match(\"a(?=b)|\\\\Qab\";\"l\").string"],"o":"\"ab\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab # lit\"|match(\"(?x)a(?=b)|\\\\Qab # lit\";\"l\").string"],"o":"\"ab # lit\"\n","c":0}
+{"g":"regex","a":["-nc","\"a\\\\b\"|match(\"a(?=\\\\\\\\)|\\\\Qa\\\\\\\\E(?x)b # comment\";\"l\").string"],"o":"\"a\\\\b\"\n","c":0}
 {"g":"paths","a":["-nc","[1,2,3][{\"start\":1,\"end\":2,\"extra\":3}]"],"o":"[2]\n","c":0}
 "###

@@ -256,6 +256,7 @@ Variables
   -f, --from-file FILE               read the filter from a file
 Regex     l picks the longest match. Use (?ix) for case-insensitive extended mode,
           (?-x) to disable extended mode or (?x:...) to limit it to one group.
+          Outside a character class, \\Q quotes text until \\E or the pattern ends.
 Editing
   -i, --in-place                     replace the file with the result
   --dry-run                          print what -i would write, and write nothing

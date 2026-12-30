@@ -6,7 +6,7 @@ The language, the flags and the messages are those of [jq](https://github.com/jq
 contributors. Two things in this repository come from it:
 
 - `src/prelude.blood` has functions that follow the definitions in jq's `src/builtin.jq`.
-- `src/parity.blood` records what jq 1.8.2 and jq 1.7 print for 379 runs.
+- `src/parity.blood` records what jq 1.8.2 and jq 1.7 print for 387 runs.
 
 The machine in `src/machine.blood` follows the design that jq describes: a stack of values with forks to go back to. The code is new.
 
