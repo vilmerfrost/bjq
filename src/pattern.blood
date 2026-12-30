@@ -46,7 +46,9 @@ fn Pattern.longest_pcre(mut p: Pattern, hay: [u8], from: u64) -> Option<Vec<Opti
     let end = hay.len
     let tail: u64 = 0
     let opts = regex.PcreOptions { case_insensitive: p.flags.contains("i"), dot_all: p.flags.contains("m") || p.flags.contains("p") }
-    let body = if p.flags.contains("x") { "(?x)${p.source}\n" } else { p.source.clone() }
+    // End an extended-mode comment before appending the assertion, including inline mode.
+    let body = if p.flags.contains("x") { "(?x)${p.source}\n" }
+        else if p.source.contains("(?x)") { "${p.source}\n" } else { p.source.clone() }
     while end > first.lo && (end - first.lo > size || (end - first.lo == size && earliest > first.lo)) {
         let re = regex.compile_pcre_with("(?:$body)(?=(?s:.{$tail})\\z)", opts)?
         if re.try_captures_at(hay, from)? is .Some(groups) {

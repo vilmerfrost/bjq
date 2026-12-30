@@ -17,7 +17,7 @@ priv fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
 
 /// A constant label. Nothing from the command line reaches the log.
 priv fn label(c: Command) -> str {
-    match c { .Query => "query", .Edit => "edit", .Schema => "schema", .Torture => "torture", .Help => "help", .Version => "version" }
+    match c { .Query => "query", .Edit => "edit", .Schema => "schema", .Compare => "diff", .Torture => "torture", .Help => "help", .Version => "version" }
 }
 
 priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
@@ -28,6 +28,7 @@ priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, s
                 .Help => { std.sys.Stdio.write_out(HELP)?; 0 },
                 .Version => { std.sys.Stdio.write_out("bjq-$VERSION\n")?; 0 },
                 .Schema => schema(o)?,
+                .Compare => compare_files(o)?,
                 .Edit => edit(o)?,
                 _ => query(o)?,
             }

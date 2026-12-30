@@ -1,0 +1,56 @@
+namespace bjq
+
+fn schema_outline(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let rows = "{\"users\":[{\"name\":\"Eve\",\"ok\":true},{\"name\":null}]}\n{\"users\":[]}\n"
+    let outline = "2 values: object\n  users: array[0..2]\n    []: object\n      name: string | null\n      ok?: boolean\n"
+    c.put("rows.jsonl", rows)?
+    c.gives(["--schema"], rows, outline)?
+    c.gives(["--schema", "rows.jsonl"], "", outline)?
+    c.gives(["--schema", "--max-depth", "1", "-"], rows, "2 values: object\n  users: array[0..2] ...\n")?
+    c.gives(["--schema"], "[]", "array[0..0]\n")?
+    c.gives(["--schema"], "", "(no values)\n")?
+    let json = c.bjq(["--schema", "--json", "rows.jsonl"], "")?
+    c.expect(json.code == 0, "could not infer JSON schema")
+    c.gives(["-c", ".schema.fields.users | [.len,.items.fields.name.type,.items.optional]"], json.out, "[[0,2],[\"string\",\"null\"],[\"ok\"]]\n")?
+    let ids = ""
+    let wide = ""
+    for i in 0..40u64 {
+        if i > 0 { ids.push(","); wide.push(",") }
+        ids.push("\"u$i\":{\"n\":$i}")
+        wide.push("\"n$i\":$i")
+    }
+    c.gives(["--schema"], "{\"ids\":{$ids}}", "object\n  ids: object (keys=40)\n    <key>: object\n      n: number\n")?
+    let limited = c.bjq(["--schema"], "{$wide}")?
+    c.expect(limited.code == 0 && limited.out.lines().len() == 30 && limited.out.contains("more fields"), "missing outline limit")
+    c.refuses(2, "--raw-output", ["--schema", "-r"])?
+    c.refuses(3, "off limits", ["--schema", ".env"])?
+    let bad = c.bjq(["--schema"], "1\n{")?
+    c.expect(bad.code == 5 && bad.out == "", "partial schema after a parse error")
+}
+
+fn file_comparisons(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let a = r#"{"users":[{},null,{"role":"read","id":1}],"old":null}"#
+    let b = r#"{"users":[{},null,{"id":1,"role":"write"},true],"new":{}}"#
+    c.put("a.json", a)?
+    c.put("b.json", b)?
+    c.put("same", r#"{"old":null, "users":[{},null,{"id":1.0,"role":"read"}]}"#)?
+    c.gives(["--diff", "a.json", "same"], "", "")?
+    c.gives(["--diff", "--json", "same", "a.json"], "", "[]\n")?
+    let r = c.bjq(["--diff", "a.json", "b.json"], "")?
+    c.expect(r.code == 1 && r.err == "" && r.out == "changed .users[2].role\nadded .users[3]\nremoved .old\nadded .new\n", "path report: ${r.code} ${r.out}${r.err}")
+    let j = c.bjq(["--diff", "b.json", "a.json", "--json"], "")?
+    c.expect(j.code == 1 && j.err == "", "JSON comparison exit")
+    c.gives(["-c", "map(.kind)"], j.out, "[\"changed\",\"removed\",\"removed\",\"added\"]\n")?
+    c.same("a.json", a)?
+    c.same("b.json", b)?
+    for bad in ["", "null true", "{", "NaN", "[01]"] {
+        c.put("bad", bad)?
+        c.refuses(2, "JSON", ["--diff", "bad", "a.json"])?
+        c.refuses(2, "JSON", ["--diff", "b.json", "bad"])?
+    }
+    c.refuses(2, "--diff", ["--diff", "a.json"])?
+    c.refuses(2, "--diff", ["--diff", "a.json", "b.json", "same"])?
+    c.refuses(2, "--diff", ["--diff", "missing", "a.json"])?
+    c.refuses(3, "off limits", ["--diff", "a.json", ".env"])?
+    c.refuses(3, "off limits", ["--diff", ".env", "b.json"])?
+}

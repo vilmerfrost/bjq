@@ -103,7 +103,12 @@ fn Heap.from_yaml_scalar(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId) -> Val {
     if doc.is_null(at) { return .Null }
     if doc.as_bool(at) is .Some(b) { return .Bool { b } }
     let text = doc.as_bytes(at)
+    // Blood 0.0.28 separates plain integers from floats. Preserve their decimal digits too.
     let number = doc.as_f64(at)
+    if number.is_none() {
+        if doc.as_i64(at) is .Some(n) { number = .Some(n.to_f64()) }
+        else if doc.as_u64(at) is .Some(n) { number = .Some(n.to_f64()) }
+    }
     if number is .Some(x) {
         // Decimal text goes through the reader for JSON, which keeps 3.10 apart from 3.1.
         if text.len > 0 && (is_digit(text[0]) || ((text[0] == '-' || text[0] == '+') && text.len > 1 && is_digit(text[1]))) && !(text.len > 1 && (text[1] | 32) >= 'a' && (text[1] | 32) != 'e') {
@@ -111,7 +116,5 @@ fn Heap.from_yaml_scalar(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId) -> Val {
         }
         return .Num { x }
     }
-    // Hexadecimal and octal.
-    if doc.as_i64(at) is .Some(n) { return .Num { x: n.to_f64() } }
     h.str(text)
 }

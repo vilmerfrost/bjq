@@ -34,6 +34,8 @@ struct Node { next: u32, off: u32, len: u32, cap: u32, tab: u32 = 0, tabcap: u32
 pub struct Raised { v: Val }
 
 pub struct Heap {
+    /// File comparison requires JSON tokens. Queries retain jq's number extensions.
+    strict_json: bool = false,
     bytes: Vec<u8> = [],
     slots: Vec<Val> = [],
     nodes: Vec<Node> = [],

@@ -16,7 +16,7 @@ struct Shape {
     is_map: bool = false,
 }
 
-struct Shapes { all: Vec<Shape> = [] }
+struct Shapes { all: Vec<Shape> = [], outline: bool = false }
 
 fn Shapes.new_one(mut s: Shapes) -> u32 { s.all.push(Shape {}); (s.all.len() - 1).to_u32() }
 
@@ -242,6 +242,47 @@ fn Shapes.text(s: Shapes, root: u32, most: u32, suffix: str) -> str {
     last
 }
 
+// ---- --schema ----
+
+/// JSON type names. Null is a value, distinct from an absent field.
+fn Shape.types(v: Shape) -> Vec<str> {
+    let names: Vec<str> = []
+    if v.bools { names.push("boolean") }
+    if v.ints || v.floats { names.push("number") }
+    if v.texts { names.push("string") }
+    if v.arrays > 0 { names.push("array") }
+    if v.objects > 0 { names.push("object") }
+    if v.nulls { names.push("null") }
+    names
+}
+
+/// Indent one line per field or element type. Reserve the last line for overflow.
+fn Shapes.describe(s: Shapes, at: u32, depth: u32, most: u32, mut lines: Vec<str>, label: str) {
+    if lines.len() >= 29 { lines.push("... (more fields, use --json)"); return }
+    let v = s.all[at.to_u64()]
+    let line = ""
+    for _ in 0..depth { line.push("  ") }
+    line.push(label)
+    let names = v.types()
+    for i in 0..names.len() {
+        if i > 0 { line.push(" | ") }
+        line.push(names[i])
+        if names[i] == "array" { line.push("[${v.shortest}..${v.longest}]") }
+        if names[i] == "object" && v.is_map { line.push(" (keys=${v.fields[0].seen})") }
+    }
+    if depth >= most && (v.item != NONE || !v.fields.is_empty()) { line.push(" ...") }
+    lines.push(line)
+    if depth >= most { return }
+    if v.item != NONE { s.describe(v.item, depth + 1, most, mut lines, "[]: ") }
+    for f in v.fields {
+        if lines.len() >= 30 { break }
+        let name = ""
+        if v.is_map { name.push("<key>") } else { push_name(mut name, f.name) }
+        name.push(if !v.is_map && f.seen < v.objects { "?: " } else { ": " })
+        s.describe(f.of, depth + 1, most, mut lines, name)
+    }
+}
+
 // ---- JSON ----
 
 const JSON_FIELDS: u64 = 32
@@ -250,8 +291,12 @@ fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val
     let i = at.to_u64()
     let kinds: Vec<Val> = []
     let more: Vec<Val> = []
-    for (on, word) in [(s.all[i].nulls, "null"), (s.all[i].bools, "bool"), (s.all[i].ints, "int"), (s.all[i].floats, "float"), (s.all[i].texts, "str"), (s.all[i].arrays > 0, "array"), (s.all[i].objects > 0, "object")] {
-        if on { kinds.push(h.str(word)) }
+    if s.outline {
+        for word in s.all[i].types() { kinds.push(h.str(word)) }
+    } else {
+        for (on, word) in [(s.all[i].nulls, "null"), (s.all[i].bools, "bool"), (s.all[i].ints, "int"), (s.all[i].floats, "float"), (s.all[i].texts, "str"), (s.all[i].arrays > 0, "array"), (s.all[i].objects > 0, "object")] {
+            if on { kinds.push(h.str(word)) }
+        }
     }
     if s.all[i].arrays > 0 {
         more.push(h.str("len"))
@@ -291,7 +336,7 @@ fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val
 /// `bjq schema FILE...`. Returns the exit status.
 pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let h = Heap.new()
-    let shapes = Shapes {}
+    let shapes = Shapes { outline: o.outline }
     let root = shapes.new_one()
     let count: u64 = 0
     let s = Source.new(o.files, o.syntax)
@@ -314,7 +359,11 @@ pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
         let tree = shapes.to_json(root, 0, o.max_depth, mut h)
         let (kn, ks) = (h.str("values"), h.str("schema"))
         h.write_json(h.object_of([kn, .Num { x: count.to_f64() }, ks, tree]), COMPACT, mut out)
-    } else if count == 0 { out.push_bytes("(no values)") } else {
+    } else if count == 0 { out.push_bytes("(no values)") } else if o.outline {
+        let lines: Vec<str> = []
+        shapes.describe(root, 0, o.max_depth, mut lines, if count > 1 { "$count values: " } else { "" })
+        out.push_bytes(std.text.join(lines, "\n"))
+    } else {
         out.push_bytes(shapes.text(root, o.max_depth, if count > 1 { " (values=$count)" } else { "" }))
     }
     out.push('\n')

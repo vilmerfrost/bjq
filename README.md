@@ -1,23 +1,24 @@
-# bjq 1.0.1
+# bjq 1.1.0
 
 `jq` for JSON, JSONL, TOML and YAML that also edits files in place and shows their shape in a few tokens. Made for coding
-agents. One binary in pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
+agents. One binary in pure Blood `0.0.28` for macOS (arm64) and Linux (x86_64).
 
 ```sh
 bjq -r '.jobs | keys[]' ci.yml                     # the jq language on YAML and TOML too
 bjq -c 'select(.level == "error")' log.jsonl       # a stream of any length in 4 MiB
 bjq -i '.limits.requests = 200' app.toml           # a safe edit that keeps comments and layout
-bjq schema log.jsonl                               # what is in there, before you ask for it
+bjq --schema log.jsonl                             # inspect types and array lengths
+bjq --diff before.json after.json                  # compare values by path
 ```
 
-- **It prints what jq prints.** 373 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
+- **It prints what jq prints.** 375 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
 - **It starts in the time of an empty process**, and reads 10,000 lines about three times as fast as jq.
 - **An edit is all or nothing**, and only the lines that have to change do.
 - **Secrets are off limits**, for reading and for writing.
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) `0.0.26` and `clang` (on Linux also `lld`).
+Needs [Blood](https://github.com/anomalyco/blood) `0.0.28` and `clang` (on Linux also `lld`).
 
 ```sh
 git clone https://github.com/vilmerfrost/bjq && cd bjq
@@ -55,10 +56,10 @@ The language is that of jq 1.8.2: paths, slices, `?`, `//`, `if`, `try`, `reduce
 and streaming forms. Numbers keep their digits until you compute with them.
 
 - In `.a.b?` only the second lookup is optional. Use `(.a.b)?` to catch errors across the chain.
-- JSON strings and keys require escaped control characters, including in `fromjson`. A slice object needs both `start` and `end`.
+- JSON strings and keys require escaped control characters, including in `fromjson`. A slice object needs both `start` and `end`. Extra keys are ignored.
 - Nested values of different types make `contains` and `inside` return false. A top-level type mismatch still raises an error.
 - Regex `m` lets a dot match a newline. Use `l` for the longest match, with the earliest match winning ties.
-  With lookaround or backreferences, longest matching can require several searches.
+  With lookaround or backreferences, longest matching can require several searches. Extended mode (`x` or inline `(?x)`) allows a trailing comment.
 - `@base64d` stops at padding. `@tsv` escapes NUL as `\0`. `join` ignores the separator for a single item.
 - As in the host jq, `strftime("%Y")` formats year 99 as `0099` on macOS and `99` on Linux.
 - The first reference to `$ENV` or `env` in a compiled filter requests one environment snapshot for the run.
@@ -72,6 +73,27 @@ and streaming forms. Numbers keep their digits until you compute with them.
   A regular expression that fails at run time exits 5.
 - Nesting ends at 10,000 levels in JSON, 128 in YAML and 64 in TOML.
 - TOML dates become strings.
+
+## Compare two JSON files
+
+`bjq --diff A.json B.json [--json]` compares one JSON value per file. Object key order and whitespace do not matter.
+Arrays compare by index. Numbers compare by decimal value, so `1` equals `1.0` and differs from `1.00000000000000001`.
+A missing key differs from a key with value `null`. A new or removed subtree gets one entry.
+
+```text
+$ bjq --diff before.json after.json
+changed .users[2].role
+removed .legacy
+added .active
+```
+
+The root path is `.`. A key containing a dot prints as `."a.b"`. Use `--json` for an array of records such as
+`{"kind":"changed","path":".users[2].role"}`. Equal files print nothing in text mode and `[]` in JSON mode.
+Exit 0 means equal, 1 means different and 2 means invalid input or usage. The file fence still returns 3.
+
+Put this bjq extension first. For a unified edit preview, use `-i --diff FILTER FILE` or `--dry-run --diff FILTER FILE`.
+The older `--diff . FILE` and dot updates such as `--diff '.x = 2' FILE` still preview edits.
+Use `--diff -- A B` to treat both names literally.
 
 ## Edit
 
@@ -108,6 +130,27 @@ that does not take the lock can still write in the instant between the last chec
 
 ## Schema
 
+`bjq --schema [FILE] [--max-depth N] [--json]` reads standard input by default. This bjq extension infers types in
+one pass. It combines records across JSONL lines and array elements. The outline shows up to 30 lines, including a
+notice when fields are omitted. The default depth is 6. A trailing `...` marks a depth limit.
+
+```text
+$ echo '[{"name":"Eve","tags":["red"]},{"name":null,"tags":[],"ok":true}]' | bjq --schema
+array[2..2]
+  []: object
+    name: string | null
+    tags: array[0..1]
+      []: string
+    ok?: boolean
+```
+
+`array[min..max]` gives the shortest and longest lengths. `[]` introduces the element type.
+For a map with many similar entries, `<key>` describes their common shape. `--json` returns the input count
+in `values` and the inferred tree in `schema`. Array nodes have `len` and, for observed elements, `items`.
+Map nodes have `values`. A union uses a list of type names.
+
+### Single-line shorthand
+
 `bjq schema FILE... [--max-depth N] [--json]` folds all values from all files into one shape. Use `-` for standard input.
 Text output targets 150 tokens and drops the deepest levels first.
 
@@ -126,8 +169,8 @@ in first-seen order and reports any additional count in `omitted_keys`. The opti
 | Exit | Meaning |
 |---|---|
 | 0 | Success, including explicit `halt` or `halt_error(0)` with `-e` |
-| 1, 4 | With `-e`: the last result was false or null; there was no result. `torture-check`: 1 when a check failed |
-| 2 | Bad usage, or a file that cannot be read |
+| 1, 4 | File comparison returns 1 for differences. With `-e`, 1 means false or null and 4 means no result. A failed torture check returns 1 |
+| 2 | Bad usage, an unreadable file or invalid JSON in a file comparison |
 | 3 | The filter does not compile, or the file is off limits: a secret, or a symbolic link with `-i` |
 | 5 | An error while the filter ran, malformed input, or an edit that was refused or failed |
 
@@ -135,7 +178,7 @@ in first-seen order and reports any additional count in `omitted_keys`. The opti
 
 Every path is held against the fence of [bsafe](https://github.com/vilmerfrost/bsafe), as written and as it resolves. Environment
 files, private keys, credential files, Git hooks under `.git/hooks` and regular files with multiple hard links are refused with
-exit 3. This also applies to `schema`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
+exit 3. This also applies to `schema`, `--schema`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
 This keeps an agent from an accident. Text that comes in through standard input is not checked.
 
 ## Speed
@@ -163,7 +206,7 @@ machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it
 
 ## Verify
 
-`blood check && blood lint && blood test` (44 tests), then `./bjq torture-check --all` (45 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && blood test` (49 tests), then `./bjq torture-check --all` (47 checks). See [AGENTS.md](AGENTS.md).
 
 ## Credits
 

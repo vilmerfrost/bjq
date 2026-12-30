@@ -1,0 +1,110 @@
+namespace bjq
+
+// The editor aligns array insertions for a patch. A report compares fixed indexes
+// instead, and reports disjoint object keys even when no key survives.
+fn Heap.comparison_value(mut h: Heap, data: [u8]) -> Val fails { BadJson } {
+    if !std.bytes.is_valid_utf8(data) { fail BadJson { at: 0, why: "Invalid UTF-8" } }
+    let at: u64 = 0
+    let v = h.read_json(data, mut at, true)?
+    skip_space(data, mut at)
+    if at != data.len || h.full { fail BadJson { at, why: "Expected one JSON value" } }
+    v
+}
+
+fn Heap.comparison_file(mut h: Heap, path: str) -> Val needs { std.sys.Fs } fails { Refusal, BadJson } {
+    let data = read_file(path)?
+    h.comparison_value(data)?
+}
+
+// Missing and null must remain distinct. Each open container stores one cursor,
+// regardless of its width. Restore the path to 'base' before each sibling.
+@derive(Copy)
+struct PairFrame {
+    before: Option<Val>, after: Option<Val>, base: u64,
+    next: u32 = 0, additions: bool = false,
+}
+
+fn path_key(mut path: Vec<u8>, name: [u8]) {
+    let plain = name.len > 0 && is_word_start(name[0])
+    for c in name { if !is_word(c) { plain = false; break } }
+    path.push('.')
+    if plain { path.push_bytes(name) } else { push_quoted(mut path, name, false) }
+}
+
+fn Heap.next_pair(mut h: Heap, mut frame: PairFrame, a: Val, b: Val, mut path: Vec<u8>) -> Option<PairFrame> {
+    if a is .Arr { .. } {
+        let i = frame.next
+        if i >= h.len(a) && i >= h.len(b) { return .None }
+        frame.next += 1
+        if path.is_empty() { path.push('.') }
+        path.push_bytes("[$i]")
+        let before: Option<Val> = if i < h.len(a) { .Some(h.at(a, i)) } else { .None }
+        let after: Option<Val> = if i < h.len(b) { .Some(h.at(b, i)) } else { .None }
+        return .Some(PairFrame { before, after, base: path.len() })
+    }
+    // Visit the old keys, then just the new keys. Lookups use the heap's index.
+    loop {
+        if !frame.additions && frame.next == h.len(a) { frame.additions = true; frame.next = 0 }
+        if frame.additions && frame.next == h.len(b) { return .None }
+        let (key, v) = h.entry(if frame.additions { b } else { a }, frame.next)
+        frame.next += 1
+        let other = h.get(if frame.additions { a } else { b }, key)
+        if frame.additions && other.is_some() { continue }
+        path_key(mut path, h.text(key))
+        let (before, after) = if frame.additions { (other, Option.Some(v)) } else { (Option.Some(v), other) }
+        return .Some(PairFrame { before, after, base: path.len() })
+    }
+}
+
+@derive(std.Json)
+struct Difference { kind: str, path: str }
+
+fn Heap.report_pairs(mut h: Heap, old: Val, new: Val, json: bool, mut out: Vec<u8>) -> bool {
+    let work: Vec<PairFrame> = [PairFrame { before: .Some(old), after: .Some(new), base: 0 }]
+    let path: Vec<u8> = []
+    let different = false
+    if json { out.push('[') }
+    while !work.is_empty() {
+        let i = work.len() - 1
+        let frame = work[i]
+        path.truncate(frame.base)
+        let kind = match (frame.before, frame.after) {
+            (.Some(a), .Some(b)) => {
+                if (a is .Arr { .. } && b is .Arr { .. }) || (a is .Obj { .. } && b is .Obj { .. }) {
+                    if h.next_pair(mut work[i], a, b, mut path) is .Some(child) { work.push(child) }
+                    else { work.truncate(i) }
+                    continue
+                }
+                if h.equal(a, b) { work.truncate(i); continue }
+                "changed"
+            },
+            (.None, _) => "added",
+            _ => "removed",
+        }
+        work.truncate(i)
+        let name = if path.is_empty() { "." } else { std.text.from_utf8_lossy(path) }
+        if json {
+            if different { out.push(',') }
+            out.push_bytes(std.json.encode(Difference { kind, path: name }))
+        } else { out.push_bytes("$kind $name\n") }
+        different = true
+    }
+    if json { out.push_bytes("]\n") }
+    different
+}
+
+pub fn compare_files(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = Heap { strict_json: true }
+    let out: Vec<u8> = []
+    let changed = try {
+        let a = h.comparison_file(o.files[0])?
+        let b = h.comparison_file(o.files[1])?
+        h.report_pairs(a, b, o.json, mut out)
+    } catch {
+        Refusal.Fenced { why } => { complain(": off limits ($why)"); return 3 },
+        Refusal.Missing { why } => { complain(": --diff cannot read file ($why)"); return 2 },
+        BadJson { at, .. } => { complain(": --diff needs one valid JSON value per file (byte $at)"); return 2 },
+    }
+    std.sys.Stdio.write_out(out)?
+    if changed { 1 } else { 0 }
+}

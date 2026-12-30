@@ -42,6 +42,18 @@ fn Heap.json_word(mut h: Heap, s: [u8], mut at: u64, last: bool) -> Val fails { 
     let w = s[from..at]
     if at == s.len && !last { at = from; fail ended(from) }
     if w.len == 0 { fail BadJson { at: from, why: unexpected(c) } }
+    if h.strict_json {
+        // Validate scalars only, keeping bjq's depth limit for containers.
+        let end: u64 = 0
+        let bad = BadJson { at: from, why: "Invalid JSON token" }
+        try { std.json.skip_value(w, mut end)? } catch { std.json.Bad { .. } => fail bad }
+        if end != w.len { fail bad }
+        // Compare both numbers as decimals even if just one fits in a double.
+        if is_digit(c) || c == '-' {
+            let .Str { at: offset, len } = h.str(w) else { fail bad }
+            return .Lit { at: offset, len }
+        }
+    }
     if is_digit(c) || (c == '-' && w.len > 1 && is_digit(w[1])) {
         if h.number(w) is .Some(v) { return v }
     } else {

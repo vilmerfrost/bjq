@@ -1,0 +1,73 @@
+namespace bjq
+
+test "inspect: extension flags leave filters and previews alone" {
+    let o = parse_args(["--schema", "--json"])?
+    assert o.command == Command.Schema && o.json && o.outline && o.files[0] == "-"
+    assert parse_args(["--diff", "./left", "../right"])?.command == Command.Compare
+    assert parse_args(["--diff", "--", "-a", "-b"])?.files[0] == "-a"
+    assert parse_args(["--diff", ".a = 1", "x"])?.command == Command.Edit
+    assert parse_args(["--dry-run", "--diff", "map(.)", "x"])?.command == Command.Edit
+    let q = parse_args(["--arg", "x", "--schema", ".", "--", "--diff"])?
+    assert q.command == Command.Query && q.named[0].text == "--schema" && q.files[0] == "--diff"
+    for args in ["--diff", "--diff a", "--diff a b c", "--diff --diff a b", "--diff -n a b", "--schema -r", "--schema --diff"] {
+        assert !refusal(args.split(" ")).is_empty()
+    }
+}
+
+fn paired(left: str, right: str, json: bool = false) -> str fails { BadJson } {
+    let h = Heap { strict_json: true }
+    let a = h.comparison_value(left)?
+    let b = h.comparison_value(right)?
+    let out: Vec<u8> = []
+    let different = h.report_pairs(a, b, json, mut out)
+    assert different == (out.len() > (if json { 3u64 } else { 0 }))
+    std.text.from_utf8_lossy(out)
+}
+
+test "inspect: semantic diff distinguishes absence, numbers, indexes and escaped keys" {
+    assert paired(r#"{"x":[1,{"b":true,"a":null}],"y":0}"#, r#"{"y":-0,"x":[1.0,{"a":null,"b":true}]}"#)? == ""
+    assert paired("true", "1")? == "changed .\n"
+    assert paired("9007199254740992", "9007199254740993")? == "changed .\n"
+    assert paired("1", "1.00000000000000001")? == "changed .\n"
+    assert paired("1e-500", "0")? == "changed .\n"
+    assert paired("1", "10.0e-1")? == ""
+    assert paired("[1,2,null]", "[2,1]")? == "changed .[0]\nchanged .[1]\nremoved .[2]\n"
+    assert paired(r#"{"x":null}"#, r#"{"y":null}"#)? == "removed .x\nadded .y\n"
+    assert paired("[]", "[{}]", true)? == "[{\"kind\":\"added\",\"path\":\".[0]\"}]\n"
+    let key = "x".repeat(90)
+    assert paired("{}", "{\"$key\":1}")? == "added .$key\n"
+    assert paired("{}", r#"{"a.b":1,"a-b":1,"":1,"\"":1,"a\nb":1}"#)? == "added .\"a.b\"\nadded .\"a-b\"\nadded .\"\"\nadded .\"\\\"\"\nadded .\"a\\nb\"\n"
+}
+
+test "inspect: diff rejects malformed documents without changing query grammar" {
+    for bad in ["", " ", "[] 0", "012", "+1", "NaN", "[Infinity]", "[.2]", "{", "[1,]", "false!"] {
+        assert (try paired("null", bad)).is_err()
+    }
+    assert results(".", "NaN")? == "null"
+    let open = "[".repeat(200)
+    let close = "]".repeat(200)
+    assert paired("${open}0$close", "${open}1$close")? == "changed .${"[0]".repeat(200)}\n"
+}
+
+test "inspect: schema outline and JSON share cardinalities and type unions" {
+    let h = Heap.new()
+    let s = Shapes { outline: true }
+    let root = s.new_one()
+    for doc in [r#"{"a":[1,2.5,"s",null],"b":true}"#, r#"{"a":[]}"#] {
+        let v = h.comparison_value(doc)?
+        s.see(root, v, mut h)
+        h.reset()
+    }
+    s.find_maps(root)
+    let lines: Vec<str> = []
+    s.describe(root, 0, 6, mut lines, "")
+    assert std.text.join(lines, "\n") == "object\n  a: array[0..4]\n    []: number | string | null\n  b?: boolean"
+    let tree = s.to_json(root, 0, 6, mut h)
+    assert h.show(tree) == r#"{"type":"object","keys":2,"fields":{"a":{"type":"array","len":[0,4],"items":{"type":["number","string","null"]}},"b":{"type":"boolean"}},"optional":["b"]}"#
+}
+
+test "inspect: YAML preserves plain integer digits and quoted strings" {
+    let h = Heap.new()
+    let values = h.read_yaml("[9007199254740993, 18446744073709551615, '12', 0x10, -5]")?
+    assert h.show(values[0]) == "[9007199254740993,18446744073709551615,\"12\",16,-5]"
+}

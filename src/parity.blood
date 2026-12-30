@@ -380,4 +380,6 @@ const PARITY: str = r###"
 {"g":"flags","a":["--raw-output0","-nc","\"ab\",1,null"],"o":"ab\u00001\u0000null\u0000","c":0}
 {"g":"flags","a":["--raw-output0","-nc","\"ab\\u0000c\""],"o":"","c":5}
 {"g":"regex","a":["-nc","[\"abc\"|match(\"a(?=b)|ab\";\"l\").string, (\"aaaa\"|match(\"(a)\\\\1|aaa\";\"l\").string)]"],"o":"[\"ab\",\"aaa\"]\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|match(\"(?x)a(?=b)|ab # comment\";\"l\")"],"o":"{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[]}\n","c":0}
+{"g":"paths","a":["-nc","[1,2,3][{\"start\":1,\"end\":2,\"extra\":3}]"],"o":"[2]\n","c":0}
 "###

@@ -31,6 +31,8 @@ test "optional access keeps errors from the base and index expression" {
 }
 
 test "nested containment and slice keys follow jq" {
+    assert results(".[{start:1,end:2,extra:3}]", "[1,2,3]")? == "[2]"
+    assert results(".[{start:1,end:2,extra:3}]", "\"abc\"")? == "\"b\""
     assert results("contains([{a:1}])", "[{\"a\":\"x\"}]")? == "false"
     assert results("inside({a:1})", "{\"a\":\"x\"}")? == "false"
     assert results("contains(1)", "\"x\"")?.starts_with("!")
@@ -69,6 +71,7 @@ test "environment constants survive resets and are absent from ordinary programs
 }
 
 test "regex reuses patterns and keeps longest match captures" {
+    assert results(r#""ab"|match("(?x)a(?=b)|ab # comment";"l").string"#, "null")? == "\"ab\""
     assert results(r#""a\nb"|test("a.b";"m")"#, "null")? == "true"
     assert results(r#""ab abb"|[match("a|b+";"lg")|[.offset,.string]]"#, "null")? == "[[4,\"bb\"]]"
     assert results(r#""ab"|match("(?<x>a|ab)";"l").captures[0].string"#, "null")? == "\"ab\""

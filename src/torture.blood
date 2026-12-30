@@ -612,6 +612,7 @@ fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
     let runs: Vec<(str, Vec<str>)> = [
         ("query", [".a", "a.json"]), ("schema", ["schema", "a.json"]), ("edit", ["-i", ".private_word = 2", "a.json"]), ("help", ["--help"]),
         ("version", ["--version"]), ("query", ["--private-word"]), ("query", [".private_word | error", "a.json"]),
+        ("schema", ["--schema", "a.json"]), ("diff", ["--diff", "a.json", "a.json"]),
         ("query", ["-nr", "\"é😀\""]), ("query", ["-nr", "\"x\" * 70000"]),
     ]
     let seen: Vec<Ran> = []
@@ -668,9 +669,10 @@ const CHECKS: [str; 38] = [
     "readers and writers at once", "symbolic links", "secrets", "usage errors", "messages and exit status", "schema of JSON and JSONL", "schema of TOML and YAML", "schema of large files",
 ]
 
-const MORE: [str; 7] = [
+const MORE: [str; 9] = [
     "telemetry on and off", "closed pipe", "long runs over one input", "mixed files, raw NUL and frozen environment",
     "diagnostics and dates", "diff previews leave files intact", "bounded schema across shards",
+    "--schema types, maps, lengths and limits", "--diff paths, strict inputs and exits",
 ]
 
 const GROUPS: [str; 12] = ["real", "flags", "values", "core", "control", "text", "regex", "numbers", "lists", "paths", "updates", "dates"]
@@ -684,7 +686,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { 
         27 => edit_toml_text(mut c)?, 28 => edit_yaml_text(mut c)?, 29 => edit_yaml_more(mut c)?, 30 => writers(mut c)?, 31 => links(mut c)?,
         32 => secrets(mut c)?, 33 => usage_errors(mut c)?, 34 => messages(mut c)?, 35 => schema_json(mut c)?, 36 => schema_other(mut c)?,
         37 => schema_large(mut c)?, 38 => telemetry(mut c)?, 39 => closed_pipe(mut c)?, 40 => long_runs(mut c)?,
-        41 => mixed_inputs(mut c)?, 42 => diagnostics(mut c)?, 43 => previews(mut c)?, _ => shards(mut c)?,
+        41 => mixed_inputs(mut c)?, 42 => diagnostics(mut c)?, 43 => previews(mut c)?, 44 => shards(mut c)?,
+        45 => schema_outline(mut c)?, _ => file_comparisons(mut c)?,
     }
 }
 
