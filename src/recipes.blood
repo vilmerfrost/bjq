@@ -103,8 +103,8 @@ fn ArgReader.inspect(mut r: ArgReader) -> Options fails { Usage } {
         if flags && a == "--" { flags = false; continue }
         if flags && (a == "-h" || a == "--help") { return Options { command: .Help } }
         if flags && a == "--json" && !o.json {
-            if o.command == Command.Require {
-                if o.syntax != Syntax.Auto { fail Usage { why: "choose one input format for --require" } }
+            if o.command != Command.Recipes {
+                if o.syntax != Syntax.Auto { fail Usage { why: "choose one input format for ${r.args[0]}" } }
                 o.syntax = .Json
             }
             o.json = true

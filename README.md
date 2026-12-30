@@ -103,6 +103,7 @@ bloodtools doctor --json | bjq --recipe pin-status -s bloodtools-pin.json -
 
 `--list-recipes` gives one description per line. Add `--json` for an array of names and descriptions.
 `--recipe NAME [FILE...]` reads files or stdin and prints one compact JSON result per value.
+For recipes, `--json`, `--toml` and `--yaml` override the file extension. Choose only one input format.
 Use `-s` to collect multiple inputs into one array. Recipe output escapes terminal controls.
 
 | Recipe | Input and result |
@@ -215,8 +216,8 @@ in first-seen order and reports any additional count in `omitted_keys`. The opti
 | 0 | Success, including explicit `halt` or `halt_error(0)` with `-e` |
 | 1 | Missing or null required path, a difference, a failed torture check or a last result of false or null with `-e` |
 | 2 | Bad usage, unknown recipe, an unreadable file or invalid JSON in a file comparison |
-| 4 | No result with `-e`, or no input for an unslurped recipe |
 | 3 | The filter does not compile, or the file is off limits: a secret, or a symbolic link with `-i` |
+| 4 | No result with `-e`, or no input for an unslurped recipe |
 | 5 | An error while the filter ran, malformed input, or an edit that was refused or failed |
 | 141 | A downstream reader closed the pipe |
 
@@ -227,7 +228,7 @@ report each error on stderr and use the last input's status as jq does. Explicit
 
 Every path is held against the fence of [bsafe](https://github.com/vilmerfrost/bsafe), as written and as it resolves. Environment
 files, private keys, credential files, Git hooks under `.git/hooks` and regular files with multiple hard links are refused with
-exit 3. This also applies to `schema`, `--schema`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
+exit 3. This also applies to `schema`, `--schema`, `--require`, `--recipe`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
 This keeps an agent from an accident. Text that comes in through standard input is not checked.
 
 ## Speed

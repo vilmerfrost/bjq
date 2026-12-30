@@ -30,6 +30,13 @@ test "inspect: agent modes refuse edits and unexpected options" {
     for args in ["--recipe timings -i", "--recipe timings --recipe hub-version", "--list-recipes file", "--require .x --yaml --toml", "--require .x -f bad", "--schema --compact --compact"] {
         assert !refusal(args.split(" ")).is_empty()
     }
+    assert parse_args(["--recipe", "mcp-servers", "--json", "config.toml"])?.syntax == Syntax.Json
+    let list = parse_args(["--list-recipes", "--json"])?
+    assert list.json && list.syntax == Syntax.Auto
+    for format in ["--yaml", "--toml"] {
+        assert !refusal(["--recipe", "mcp-servers", "--json", format.clone()]).is_empty()
+        assert !refusal(["--recipe", "mcp-servers", format.clone(), "--json"]).is_empty()
+    }
     let o = parse_args(["--require", ".a", "--require", ".b", "--", "-data"])?
     assert o.command == Command.Require && o.required.len() == 2 && o.files[0] == "-data"
 }

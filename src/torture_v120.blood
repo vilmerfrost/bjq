@@ -62,6 +62,11 @@ fn recipe_case(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails 
     let r = c.bjq(["--recipe", name.clone()], input)?
     c.expect(r.code == 0 && r.out == "$want\n" && r.err == "", "$name gave ${r.code} ${r.out}${r.err}")
     if name == "mcp-servers" {
+        c.put("config.toml", "[mcp_servers.test]\ncommand = 'tool'\n")?
+        c.gives(["--recipe", name.clone(), "config.toml"], "", "[{\"name\":\"test\",\"command\":\"tool\",\"args\":[]}]\n")?
+        c.refuses(5, "config.toml", ["--recipe", name.clone(), "--json", "config.toml"])?
+        c.refuses(2, "--recipe", ["--recipe", name.clone(), "--json", "--toml", "config.toml"])?
+        c.refuses(2, "--recipe", ["--recipe", name.clone(), "--toml", "--json", "config.toml"])?
         c.gives(["--recipe", name.clone(), "--toml"], "[mcp_servers.test]\ncommand = 'tool'\n[mcp_servers.test.env]\nKEY = 'SECRET'\n", "[{\"name\":\"test\",\"command\":\"tool\",\"args\":[]}]\n")?
     } else if name == "timings" {
         let table = c.bjq(["-nc", "{modules:[range(1;21) | {module:tostring,seconds:.}]}"], "")?
