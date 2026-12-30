@@ -1,0 +1,161 @@
+namespace bjq
+
+// Pure in-memory unit tests for bjq v1.3.0 (F77 structural diff, keyed arrays,
+// --ignore, HandleEnvelope extraction, --unwrap-mcp, --project, bjq mcp, --jsonl-stream).
+
+test "v130: structural diff ignores key order, respects types, and handles --ignore" {
+    let r = diff_json_values(
+        r#"{"a":1,"nested":{"y":true,"x":"hi"},"elapsed_ms":12,"meta":{"ts":100}}"#,
+        r#"{"meta":{"ts":200},"nested":{"x":"hi","y":true},"a":1.0,"elapsed_ms":99}"#,
+        DiffOpts { ignores: [".elapsed_ms", "/meta/ts"] },
+    )?
+    assert r.equal && r.added_count == 0 && r.removed_count == 0 && r.changed_count == 0 && r.unchanged_count == 3
+
+    // Type distinctions: 1 vs "1" vs true vs null
+    for (left, right) in [("1", "\"1\""), ("1", "true"), ("false", "null"), ("0", "false"), ("\"\"", "null")] {
+        let d = diff_json_values(left, right, DiffOpts {})?
+        assert !d.equal && d.changed_count == 1 && d.changes.len() == 1
+        assert d.changes[0].kind == "changed" && d.changes[0].path == "."
+        assert (d.changes[0].old_json ?? "") == left && (d.changes[0].new_json ?? "") == right
+    }
+
+    // Anywhere ignore (..pid) and wildcard ignore (.items[*].ts)
+    let w = diff_json_values(
+        r#"{"pid":1,"sub":{"pid":2},"items":[{"id":1,"ts":10},{"id":2,"ts":20}]}"#,
+        r#"{"pid":9,"sub":{"pid":8},"items":[{"id":1,"ts":99},{"id":2,"ts":88}]}"#,
+        DiffOpts { ignores: ["..pid", ".items[*].ts"] },
+    )?
+    assert w.equal && w.changes.is_empty()
+
+    // Truncated / malformed JSON never produces false equal
+    for bad in ["", "{", "{\"a\":1", "[1,2", "null true"] {
+        assert (try { diff_json_values(bad, bad, DiffOpts {})? }) is .Err(.BadJson { .. })
+    }
+}
+
+test "v130: keyed array diff aligns reordered objects and catches missing or duplicate keys" {
+    let a = r#"{"users":[{"id":1,"name":"Alice","role":"user","tags":["a"]},{"id":2,"name":"Bob","role":"admin"},{"id":3,"name":"Cara","role":"ops"}]}"#
+    let b = r#"{"users":[{"id":3,"name":"Cara","role":"ops"},{"id":1.0,"name":"Alice","role":"admin","tags":["a","b"]},{"id":4,"name":"Dan","role":"dev"}]}"#
+    let r = diff_json_values(a, b, DiffOpts { key: .Some("id") })?
+    assert !r.equal
+    assert r.unchanged_count == 1
+    assert r.removed_count == 1
+    assert r.added_count == 2 // .users[id=1].tags[1] and .users[id=4]
+    assert r.changed_count == 1 // .users[id=1].role
+    let out: Vec<u8> = []
+    format_diff_json(r, mut out)
+    let s = std.text.from_utf8_lossy(out)
+    assert s.contains("\"equal\":false") && s.contains("\"unchanged_count\":1")
+    assert s.contains("\"old\":\"user\",\"new\":\"admin\"")
+
+    // Fully equal when reordered
+    let eq = diff_json_values(
+        r#"[{"id":"a","v":1},{"id":"b","v":2}]"#,
+        r#"[{"id":"b","v":2},{"id":"a","v":1}]"#,
+        DiffOpts { key: .Some("id") },
+    )?
+    assert eq.equal && eq.unchanged_count == 2
+
+    // Type-distinct keys 1 vs "1" are NOT duplicates
+    let typed = diff_json_values(
+        r#"[{"id":1,"v":"num"},{"id":"1","v":"str"}]"#,
+        r#"[{"id":"1","v":"str"},{"id":1,"v":"num"}]"#,
+        DiffOpts { key: .Some("id") },
+    )?
+    assert typed.equal && typed.unchanged_count == 2
+
+    // Missing key or null key fails cleanly
+    assert (try { diff_json_values(r#"[{"id":1},{"name":"no-id"}]"#, "[]", DiffOpts { key: .Some("id") })? }) is .Err(.MissingKey { .. })
+    assert (try { diff_json_values(r#"[{"id":null}]"#, "[]", DiffOpts { key: .Some("id") })? }) is .Err(.MissingKey { .. })
+
+    // Duplicate key (including 1 vs 1.0) fails cleanly
+    assert (try { diff_json_values(r#"[{"id":1},{"id":1.0}]"#, "[]", DiffOpts { key: .Some("id") })? }) is .Err(.DuplicateKey { .. })
+}
+
+test "v130: HandleEnvelope auto-extraction, strict --handle, and tampered tag rejection" {
+    let h1 = sample_handle("run-1", r#"{"ok":true,"count":3,"elapsed_ms":10}"#)
+    let h2 = sample_handle("run-2", r#"{"count":3,"ok":true,"elapsed_ms":25}"#)
+    assert !h1.is_empty() && !h2.is_empty()
+
+    // Auto-extract without --handle
+    let auto = diff_json_values(h1, h2, DiffOpts { ignores: [".elapsed_ms"] })?
+    assert auto.equal && auto.used_handle
+
+    // Explicit --handle succeeds on valid envelopes and refuses plain JSON or tampered tags
+    let strict = diff_json_values(h1, h2, DiffOpts { handle: true, ignores: [".elapsed_ms"] })?
+    assert strict.equal && strict.used_handle
+
+    assert (try { diff_json_values(r#"{"ok":true}"#, h2, DiffOpts { handle: true })? }) is .Err(.BadHandle { .. })
+    let tampered = h1.replace(":3", ":9")
+    assert tampered != h1
+    assert (try { diff_json_values(tampered, h2, DiffOpts { handle: true })? }) is .Err(.BadHandle { .. })
+}
+
+test "v130: in-memory MCP unwrap and projection work with zero I/O and fail closed" {
+    let mcp_ok = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"schema_version\":\"bsynth.scan.v1\",\"elapsed_ms\":4,\"total_hazards\":0,\"shown_findings\":0,\"findings\":[]}"}]}}"#
+    let proj = project_jsonl(mcp_ok, "blood-receipt", true)?
+    assert proj.len() == 1
+    assert proj[0] == r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":4,"coverage":null,"truncated":false,"error_count":0}"#
+
+    // Direct CallToolResult + jq expression over JSONL stream
+    let stream = "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":1,\\\"ok\\\":true}\"}]}\n{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":2,\\\"ok\\\":false}\"}]}\n"
+    let rows = project_jsonl(stream, "{id,ok}", true)?
+    assert rows.len() == 2 && rows[0] == r#"{"id":1,"ok":true}"# && rows[1] == r#"{"id":2,"ok":false}"#
+
+    // Plain non-JSON MCP text stays intact
+    let plain = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"saved ok"}]}}"#
+    let kept = project_jsonl(plain, ".result.content[0].text", true)?
+    assert kept.len() == 1 && kept[0] == "\"saved ok\""
+
+    // Truncated structured JSON inside MCP text fails closed without echoing secrets
+    let broken_mcp = r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"secret\":\"SECRET\""}]}}"#
+    let res = try { project_jsonl(broken_mcp, ".", true)? }
+    let err = match res { .Err(.BadInput { why }) => why, _ => "" }
+    assert err.contains("malformed JSON") && !err.contains("SECRET")
+
+    // Diff two MCP responses with --unwrap-mcp
+    let mcp_a = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"a\":1,\"ts\":10}"}]}}"#
+    let mcp_b = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"a\":1,\"ts\":20}"}]}}"#
+    let md = diff_json_values(mcp_a, mcp_b, DiffOpts { unwrap_mcp: true, ignores: [".ts"] })?
+    assert md.equal
+}
+
+test "v130: CLI parser accepts new diff/project/mcp flags and rejects conflicts without secret echo" {
+    let d = parse_args(["--diff", "--key", "id", "--ignore", ".elapsed_ms", "--ignore", "/meta/ts", "--handle", "--unwrap-mcp", "--json", "--exit-code", "-", "b.json"])?
+    assert d.command == Command.Compare && (d.diff_key ?? "") == "id" && d.diff_ignores.len() == 2
+    assert d.diff_handle && d.unwrap_mcp && d.json && d.diff_exit_code && d.files[0] == "-" && d.files[1] == "b.json"
+
+    let p = parse_args(["--project", "blood-receipt", "--jsonl-stream", "-"])?
+    assert p.command == Command.Project && p.unwrap_mcp && p.jsonl_stream && p.unbuffered
+
+    let m = parse_args(["mcp", "--diff", "--json", "a.json", "b.json"])?
+    assert m.command == Command.Compare && m.unwrap_mcp && m.json
+
+    let m2 = parse_args(["mcp", "--require", ".ok", "-"])?
+    assert m2.command == Command.Require && m2.unwrap_mcp
+
+    let q = parse_args(["--unwrap-mcp", "--jsonl-stream", ".a"])?
+    assert q.command == Command.Query && q.unwrap_mcp && q.jsonl_stream && q.unbuffered
+
+    // Conflicts and bad usages fail cleanly without echoing SECRET
+    let bad_cases: Vec<str> = [
+        "--diff - -",
+        "--diff --key=SECRET a b",
+        "--diff --ignore=SECRET a b",
+        "--diff --ignore SECRET a b",
+        "--diff --key id --key name a b",
+        "--diff --bad=SECRET a b",
+        "--unwrap-mcp --toml .",
+        "--unwrap-mcp -R .",
+        "--unwrap-mcp -i . a.json",
+        "--jsonl-stream --yaml .",
+        "--project --bad=SECRET",
+        "mcp -i . a.json",
+        "mcp --toml .",
+        "--recipe blood-receipt --unwrap-mcp --yaml",
+    ]
+    for line in bad_cases {
+        let why = refusal(line.split(" "))
+        assert !why.is_empty() && !why.contains("SECRET")
+    }
+}

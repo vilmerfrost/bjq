@@ -289,7 +289,7 @@ pub fn query(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     let h = Heap.new()
     let prog = try { prepare(o, mut h)? } catch { Stopped { why, code } => { complain(": $why"); return code } }
     let r = Runner {
-        m: Machine.new(move prog), s: Source.new(o.files, o.syntax),
+        m: Machine.new(move prog), s: Source.new_mcp(o.files, o.syntax, o.unwrap_mcp),
         p: Printer { style: o.style, raw: o.raw, nul: o.nul, join: o.join, unbuffered: o.unbuffered },
     }
     let failed: Option<std.sys.IoError> = .None
@@ -299,7 +299,7 @@ pub fn query(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     if move failed is .Some(e) { fail move e }
     if halted || code != 0 { return code }
     if missing { return 2 }
-    if runtime_error && (o.status || o.command == Command.Recipe) { return 5 }
+    if runtime_error && (o.status || o.command == Command.Recipe || o.command == Command.Project) { return 5 }
     if o.command == Command.Recipe && values == 0 { complain(": recipe needs an input value"); return 4 }
     if !o.status { return 0 }
     match last { .None => 4, .Some(good) => if good { 0 } else { 1 } }

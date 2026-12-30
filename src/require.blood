@@ -65,7 +65,7 @@ fn check_required(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Li
         paths.push(steps)
     }
     h.freeze()
-    let s = Source.new(o.files, o.syntax)
+    let s = Source.new_mcp(o.files, o.syntax, o.unwrap_mcp)
     let count: u64 = 0
     let code: u8 = 0
     try {

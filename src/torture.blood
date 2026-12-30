@@ -669,13 +669,15 @@ const CHECKS: [str; 38] = [
     "readers and writers at once", "symbolic links", "secrets", "usage errors", "messages and exit status", "schema of JSON and JSONL", "schema of TOML and YAML", "schema of large files",
 ]
 
-const MORE: [str; 19] = [
+const MORE: [str; 23] = [
     "telemetry on and off", "closed pipe", "long runs over one input", "mixed files, raw NUL and frozen environment",
     "diagnostics and dates", "diff previews leave files intact", "bounded schema across shards",
     "--schema types, maps, lengths and limits", "--diff paths, strict inputs and exits",
     "required paths across records", "compact schema limits", "recipe discovery and misuse",
     "MCP projection", "timing totals and p95", "Blood receipt fields", "viewport and severity counts",
     "hub health", "pin alignment", "pipe exits and terminal escapes",
+    "--diff stdin, HandleEnvelope, --ignore and strict errors", "--diff --key array alignment and key errors",
+    "zero-temp-file MCP projection, --unwrap-mcp and --jsonl-stream", "v1.3.0 cold execution latency (< 50 ms)",
 ]
 
 const GROUPS: [str; 12] = ["real", "flags", "values", "core", "control", "text", "regex", "numbers", "lists", "paths", "updates", "dates"]
@@ -692,7 +694,9 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { 
         41 => mixed_inputs(mut c)?, 42 => diagnostics(mut c)?, 43 => previews(mut c)?, 44 => shards(mut c)?,
         45 => schema_outline(mut c)?, 46 => file_comparisons(mut c)?,
         47 => required_cases(mut c)?, 48 => compact_cases(mut c)?, 49 => recipe_list_cases(mut c)?,
-        n if n < 56 => recipe_case(i - 50, mut c)?, _ => pipe_cases(mut c)?,
+        n if n < 56 => recipe_case(i - 50, mut c)?, 56 => pipe_cases(mut c)?,
+        57 => diff_v130_cases(mut c)?, 58 => diff_keyed_cases(mut c)?,
+        59 => mcp_project_cases(mut c)?, _ => v130_latency_cases(mut c)?,
     }
 }
 

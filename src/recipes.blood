@@ -120,6 +120,11 @@ const RECIPES: [(str, str, str); 6] = [
     ("pin-status", "Inspect a pin or doctor report, or compare both as an array.", PIN),
 ]
 
+pub fn recipe_filter(name: str) -> Option<str> {
+    for (id, _, filter) in RECIPES { if name == id { return .Some(filter.clone()) } }
+    .None
+}
+
 @derive(std.Json)
 struct RecipeInfo { name: str, description: str }
 
@@ -167,9 +172,18 @@ fn ArgReader.inspect(mut r: ArgReader) -> Options fails { Usage } {
         if flags && a == "--require" && o.command == Command.Require {
             if r.at < r.args.len() && (r.args[r.at] == "--help" || r.args[r.at] == "-h") { return Options { command: .Help } }
             o.required.push(r.take(a, "a path like .name")?)
+        } else if flags && a == "--unwrap-mcp" && !o.unwrap_mcp {
+            if o.syntax == Syntax.Toml || o.syntax == Syntax.Yaml { fail Usage { why: "--unwrap-mcp reads JSON, so it does not go with --toml or --yaml" } }
+            o.unwrap_mcp = true
+        } else if flags && a == "--jsonl-stream" && o.command == Command.Recipe && !o.jsonl_stream {
+            if o.syntax == Syntax.Toml || o.syntax == Syntax.Yaml { fail Usage { why: "--jsonl-stream reads JSON, so it does not go with --toml or --yaml" } }
+            o.jsonl_stream = true
+            o.unbuffered = true
+            o.syntax = .Json
         } else if flags && (a == "-s" || a == "--slurp") && o.command == Command.Recipe && !o.slurp {
             o.slurp = true
         } else if flags && (a == "--yaml" || a == "--toml") && o.syntax == Syntax.Auto {
+            if o.unwrap_mcp || o.jsonl_stream { fail Usage { why: "choose JSON or $a for ${r.args[0]}" } }
             o.syntax = if a == "--yaml" { .Yaml } else { .Toml }
         } else if flags && a.starts_with("-") && a != "-" {
             fail Usage { why: "unexpected flag ${flag_name(a)} for ${r.args[0]}" }

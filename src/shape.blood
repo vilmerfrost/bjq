@@ -350,7 +350,7 @@ pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
     let shapes = Shapes { outline: o.outline, compact: o.compact }
     let root = shapes.new_one()
     let count: u64 = 0
-    let s = Source.new(o.files, o.syntax)
+    let s = Source.new_mcp(o.files, o.syntax, o.unwrap_mcp)
     let bad: Option<BadInput> = .None
     try {
         loop {

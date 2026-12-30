@@ -93,18 +93,62 @@ fn Heap.report_pairs(mut h: Heap, old: Val, new: Val, json: bool, mut out: Vec<u
     different
 }
 
+fn read_diff_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    if path == "-" {
+        let data = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+            std.sys.IoError { path: _, kind } => fail Refusal.Missing { why: kind.message() },
+        }
+        return data
+    }
+    read_file(path)?
+}
+
+fn is_handle_bytes(data: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(data) { return false }
+    let trimmed = trim_trailing_newline(data)
+    let raw = std.text.from_utf8_lossy(trimmed)
+    (try { bsafe.handle.decode_envelope(raw)? }).is_ok()
+}
+
 pub fn compare_files(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let h = Heap { strict_json: true }
-    let out: Vec<u8> = []
-    let changed = try {
-        let a = h.comparison_file(o.files[0])?
-        let b = h.comparison_file(o.files[1])?
-        h.report_pairs(a, b, o.json, mut out)
+    let (a_data, b_data) = try {
+        let a = read_diff_input(o.files[0])?
+        let b = read_diff_input(o.files[1])?
+        (a, b)
     } catch {
         Refusal.Fenced { why } => { complain(": off limits ($why)"); return 3 },
         Refusal.Missing { why } => { complain(": --diff cannot read file ($why)"); return 2 },
-        BadJson { at, .. } => { complain(": --diff needs one valid JSON value per file (byte $at)"); return 2 },
     }
+    let structured = o.diff_key.is_some() || !o.diff_ignores.is_empty() || o.diff_handle ||
+        o.unwrap_mcp || o.diff_summary || o.diff_exit_code || o.files[0] == "-" || o.files[1] == "-" ||
+        is_handle_bytes(a_data) || is_handle_bytes(b_data)
+    let out: Vec<u8> = []
+    if !structured {
+        let h = Heap { strict_json: true }
+        let changed = try {
+            let a = h.comparison_value(a_data)?
+            let b = h.comparison_value(b_data)?
+            h.report_pairs(a, b, o.json, mut out)
+        } catch {
+            BadJson { at, .. } => { complain(": --diff needs one valid JSON value per file (byte $at)"); return 2 },
+        }
+        std.sys.Stdio.write_out(out)?
+        return if changed { 1 } else { 0 }
+    }
+    let opts = DiffOpts {
+        key: if o.diff_key is .Some(k) { .Some(k.clone()) } else { .None },
+        ignores: o.diff_ignores.clone(),
+        handle: o.diff_handle,
+        unwrap_mcp: o.unwrap_mcp,
+    }
+    let report = try { diff_json_values(a_data, b_data, opts)? } catch {
+        DiffErr.BadJson { at, .. } => { complain(": --diff needs one valid JSON value per input (byte $at)"); return 5 },
+        DiffErr.BadHandle { why } => { complain(": --diff --handle: $why"); return 5 },
+        DiffErr.BadIgnore => { complain(": invalid --ignore path, use .field or /field"); return 2 },
+        DiffErr.MissingKey { path, key } => { complain(": --diff --key '$key': missing or non-scalar key at $path"); return 5 },
+        DiffErr.DuplicateKey { path, key } => { complain(": --diff --key '$key': duplicate key in array at $path"); return 5 },
+    }
+    if o.json { format_diff_json(report, mut out) } else { format_diff_text(report, o.diff_summary, mut out) }
     std.sys.Stdio.write_out(out)?
-    if changed { 1 } else { 0 }
+    if report.equal { 0 } else { 1 }
 }

@@ -1,0 +1,200 @@
+namespace bjq
+
+// Zero-temp-file in-memory MCP / JSONL response projection (--project, bjq mcp, --unwrap-mcp).
+// Pure library entry points have zero host/filesystem capabilities.
+
+pub enum ProjectErr {
+    BadFilter { why: str },
+    BadInput { why: str },
+    Runtime { why: str },
+}
+
+/// Unwraps JSON-RPC / MCP tool responses (`result.content[0].text` or `content[0].text`)
+/// in memory when the embedded text is valid JSON. Fails closed if the text looks like
+/// structured JSON (`{` or `[`) but is malformed or truncated; never echoes raw text.
+pub fn unwrap_mcp_val(v: Val, mut h: Heap) -> Val fails { BadJson } {
+    if !(v is .Obj { .. }) { return v }
+    let container = match h.field(v, "result") {
+        .Some(res) if res is .Obj { .. } => res,
+        _ => v,
+    }
+    let .Some(content) = h.field(container, "content") else { return v }
+    if !(content is .Arr { .. }) || h.len(content) == 0 { return v }
+    let first = h.at(content, 0)
+    if !(first is .Obj { .. }) { return v }
+    let .Some(text_val) = h.field(first, "text") else { return v }
+    if !(text_val is .Str { .. }) { return v }
+    let raw = h.text(text_val).to_vec()
+    let at: u64 = 0
+    skip_space(raw, mut at)
+    if at >= raw.len() { return v }
+    let looks_structured = raw[at] == '{' || raw[at] == '['
+    let marks = (h.bytes.len(), h.slots.len(), h.nodes.len(), h.tabs.len())
+    let parsed = try {
+        let inner = h.read_json(raw, mut at, true)?
+        skip_space(raw, mut at)
+        if at != raw.len() || h.full { fail BadJson { at, why: "trailing data in MCP content[0].text" } }
+        Option.Some(inner)
+    } catch {
+        BadJson { at: err_at, .. } => {
+            h.bytes.truncate(marks.0)
+            h.slots.truncate(marks.1)
+            h.nodes.truncate(marks.2)
+            h.tabs.truncate(marks.3)
+            if looks_structured { fail BadJson { at: err_at, why: "malformed JSON in MCP content[0].text" } }
+            Option<Val>.None
+        },
+    }
+    parsed ?? v
+}
+
+/// Resolves an expression or built-in recipe name into a jq filter string.
+pub fn resolve_project_filter(expr_or_recipe: str) -> str {
+    recipe_filter(expr_or_recipe) ?? expr_or_recipe.clone()
+}
+
+/// Pure in-memory JSON/JSONL projection (ZERO temp files, ZERO filesystem/host capabilities).
+/// Accepts either a recipe name (e.g. `blood-receipt`) or any jq filter expression.
+pub fn project_jsonl(input: [u8], expr_or_recipe: str, unwrap_mcp: bool) -> Vec<str> fails { ProjectErr } {
+    if !std.bytes.is_valid_utf8(input) { fail ProjectErr.BadInput { why: "invalid UTF-8" } }
+    let filter = resolve_project_filter(expr_or_recipe)
+    let h = Heap.new()
+    let src = std.bytes.of_str(filter)
+    let prog = try { compile(src, [], mut h)? } catch { e => fail ProjectErr.BadFilter { why: filter_error(src, e) } }
+    h.freeze()
+    let m = Machine.new(move prog)
+    let style = Style { ascii: true, ..COMPACT }
+    let writer = Writer {}
+    let results: Vec<str> = []
+    let at: u64 = 0
+    if input.len >= 3 && std.bytes.starts_with(input, b"\xEF\xBB\xBF") { at = 3 }
+    loop {
+        skip_space(input, mut at)
+        if at >= input.len { break }
+        h.reset()
+        let v = try { h.read_json(input, mut at, true)? } catch {
+            BadJson { at: pos, .. } => fail ProjectErr.BadInput { why: "invalid JSON at byte $pos" },
+        }
+        if unwrap_mcp {
+            v = try { unwrap_mcp_val(v, mut h)? } catch {
+                BadJson { why, .. } => fail ProjectErr.BadInput { why },
+            }
+        }
+        m.start(v)
+        let e = m.run(mut h)
+        loop {
+            match e {
+                .Out { v: x } => {
+                    let out: Vec<u8> = []
+                    h.write_with(x, style, mut writer, mut out)
+                    results.push(std.text.from_utf8_lossy(out))
+                    e = m.next(mut h)
+                },
+                .Failed { v: x } => {
+                    let why = if x is .Str { .. } { std.text.from_utf8_lossy(h.text(x)) } else { h.show(x) }
+                    fail ProjectErr.Runtime { why }
+                },
+                .Ask { .. } => fail ProjectErr.Runtime { why: "in-memory projection does not support interactive host operations" },
+                .Done => break,
+            }
+        }
+    }
+    results
+}
+
+/// Fast in-memory single-file path for `--project` on small JSON/MCP files (<= 1 MiB).
+/// Returns `.None` to fall back to the streaming `query` engine for stdin, large files, or extra flags.
+pub fn try_project_fast(o: Options) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if o.command != Command.Project || o.jsonl_stream || o.slurp || o.raw || o.status || !o.named.is_empty() { return .None }
+    if o.files.len() != 1 || o.files[0] == "-" { return .None }
+    let .Some(expr) = o.filter else { return .None }
+    let data = try { read_file(o.files[0])? } catch {
+        Refusal.Fenced { why } => { complain(": file is off limits: $why"); return .Some(3) },
+        Refusal.Missing { why } => { complain(": Could not open ${o.files[0]}: $why"); return .Some(2) },
+    }
+    if data.len() > 1_048_576 { return .None }
+    let lines = try { project_jsonl(data, expr, o.unwrap_mcp)? } catch {
+        ProjectErr.BadFilter { why } => { complain(": $why"); return .Some(3) },
+        ProjectErr.BadInput { why } => { complain(": $why"); return .Some(5) },
+        ProjectErr.Runtime { why } => { complain(": $why"); return .Some(5) },
+    }
+    let out: Vec<u8> = []
+    for line in lines { out.push_bytes(line); out.push('\n') }
+    if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+    .Some(0)
+}
+
+fn ArgReader.parse_project(mut r: ArgReader) -> Options fails { Usage } {
+    let o = Options { command: .Project, unwrap_mcp: true, style: Style { ascii: true, ..COMPACT } }
+    if r.at < r.args.len() && (r.args[r.at] == "--help" || r.args[r.at] == "-h") { return Options { command: .Help } }
+    let expr = r.take("--project", "a jq filter or recipe name")?
+    if expr.is_empty() { fail Usage { why: "--project needs a non-empty filter or recipe name" } }
+    if expr.starts_with("--") || is_short(expr) { fail Usage { why: "unknown flag ${flag_name(expr)} for --project" } }
+    o.filter = .Some(resolve_project_filter(expr))
+    let flags = true
+    while r.at < r.args.len() {
+        let a = r.args[r.at].clone()
+        r.at += 1
+        if flags && a == "--" { flags = false; continue }
+        if flags && (a == "-h" || a == "--help") { return Options { command: .Help } }
+        if flags && a.contains("=") { fail Usage { why: "unknown flag ${flag_name(a)} for --project" } }
+        if flags && a == "--unwrap-mcp" { o.unwrap_mcp = true; continue }
+        if flags && a == "--jsonl-stream" { o.jsonl_stream = true; o.unbuffered = true; o.syntax = .Json; continue }
+        if flags && a == "--unbuffered" { o.unbuffered = true; continue }
+        if flags && (a == "-r" || a == "--raw-output") { o.raw = true; continue }
+        if flags && (a == "-c" || a == "--compact-output") { o.style = Style { ascii: true, ..COMPACT }; continue }
+        if flags && (a == "-s" || a == "--slurp") { o.slurp = true; continue }
+        if flags && (a == "-e" || a == "--exit-status") { o.status = true; continue }
+        if flags && a == "--json" { o.syntax = .Json; continue }
+        if flags && a == "--arg" {
+            let name = r.take(a, "a name and a text")?
+            let text = r.take(a, "a name and a text")?
+            o.named.push(Named { name, text, how: .Text })
+            continue
+        }
+        if flags && a == "--argjson" {
+            let name = r.take(a, "a name and a JSON text")?
+            let text = r.take(a, "a name and a JSON text")?
+            o.named.push(Named { name, text, how: .Json })
+            continue
+        }
+        if flags && a.starts_with("-") && a != "-" {
+            fail Usage { why: "unexpected flag ${flag_name(a)} for --project" }
+        }
+        o.files.push(a)
+    }
+    o
+}
+
+/// `bjq mcp ...`: delegates to --project, --diff, --recipe, --require, --schema, or filter with --unwrap-mcp enabled.
+fn ArgReader.parse_mcp(mut r: ArgReader) -> Options fails { Usage } {
+    if r.at >= r.args.len() {
+        return Options { command: .Project, filter: .Some("."), unwrap_mcp: true, style: Style { ascii: true, ..COMPACT } }
+    }
+    let first = r.args[r.at]
+    if first == "-h" || first == "--help" { return Options { command: .Help } }
+    let rest: Vec<str> = []
+    for i in r.at..r.args.len() { rest.push(r.args[i].clone()) }
+    if first == "--project" || first == "--diff" || first == "--recipe" || first == "--require" || first == "--schema" || first == "schema" {
+        let o = parse_args(rest)?
+        if o.command == Command.Edit { fail Usage { why: "bjq mcp does not support --in-place or --dry-run" } }
+        if o.syntax == Syntax.Toml || o.syntax == Syntax.Yaml || o.syntax == Syntax.Raw {
+            fail Usage { why: "bjq mcp reads JSON, not --toml, --yaml or --raw-input" }
+        }
+        o.unwrap_mcp = true
+        return o
+    }
+    // `bjq mcp [FLAGS] FILTER [FILE...]`
+    let o = parse_args(rest)?
+    if o.command == Command.Edit { fail Usage { why: "bjq mcp does not support --in-place or --dry-run" } }
+    if o.syntax == Syntax.Toml || o.syntax == Syntax.Yaml || o.syntax == Syntax.Raw {
+        fail Usage { why: "bjq mcp reads JSON, not --toml, --yaml or --raw-input" }
+    }
+    if o.command == Command.Query {
+        o.command = .Project
+        if o.filter is .Some(f) { o.filter = .Some(resolve_project_filter(f)) }
+        if !o.style_set { o.style = Style { ascii: true, ..COMPACT } }
+    }
+    o.unwrap_mcp = true
+    o
+}

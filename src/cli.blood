@@ -2,10 +2,10 @@ namespace bjq
 
 // The command line. An unknown flag is named, never ignored.
 
-pub const VERSION: str = "1.2.0"
+pub const VERSION: str = "1.3.0"
 
 @derive(Copy, Eq)
-pub enum Command { Query, Edit, Schema, Compare, Require, Recipe, Recipes, Torture, Help, Version }
+pub enum Command { Query, Edit, Schema, Compare, Require, Recipe, Recipes, Project, Torture, Help, Version }
 
 pub struct Usage { why: str }
 
@@ -23,6 +23,9 @@ pub struct Options {
     in_place: bool = false, dry_run: bool = false, diff: bool = false,
     json: bool = false, all: bool = false, outline: bool = false,
     compact: bool = false, required: Vec<str> = [],
+    diff_key: Option<str> = .None, diff_ignores: Vec<str> = [],
+    diff_handle: bool = false, diff_summary: bool = false, diff_exit_code: bool = false,
+    unwrap_mcp: bool = false, jsonl_stream: bool = false,
     style: Style = Style {}, style_set: bool = false, syntax: Syntax = .Auto,
     named: Vec<Named> = [], positional: Vec<Named> = [],
     max_depth: u32 = 6,
@@ -70,7 +73,7 @@ fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
         fail Usage { why: "unknown flag $name" }
     }
     if r.o.outline && flag == "--compact" && !r.o.compact { r.o.compact = true; return }
-    if r.o.command == Command.Schema && flag != "--max-depth" && flag != "--json" && flag != "--toml" && flag != "--yaml" && flag != "--help" {
+    if r.o.command == Command.Schema && flag != "--max-depth" && flag != "--json" && flag != "--toml" && flag != "--yaml" && flag != "--unwrap-mcp" && flag != "--help" {
         fail Usage { why: "unknown flag $flag for bjq schema" }
     }
     match flag {
@@ -101,6 +104,8 @@ fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
         "--json" => if r.o.command == Command.Schema { r.o.json = true } else { r.syntax(.Json)? },
         "--toml" => r.syntax(.Toml)?,
         "--yaml" => r.syntax(.Yaml)?,
+        "--unwrap-mcp" => r.o.unwrap_mcp = true,
+        "--jsonl-stream" => { r.o.jsonl_stream = true; r.o.unbuffered = true; r.style(COMPACT); r.syntax(.Json)? },
         "--max-depth" if r.o.command == Command.Schema => { let t = r.take(flag, "a depth")?; r.o.max_depth = whole(flag, t, 1000)? },
         "--help" => r.o.command = .Help,
         "--version" => r.o.command = .Version,
@@ -135,15 +140,45 @@ fn is_short(a: [u8]) -> bool { a.len() > 1 && a[0] == '-' && !is_digit(a[1]) && 
 fn compare_args(args: Vec<str>) -> Options fails { Usage } {
     let o = Options { command: .Compare }
     let flags = true
-    for i in 1..args.len() {
+    let i: u64 = 1
+    while i < args.len() {
         let a = args[i]
+        i += 1
         if flags && a == "--" { flags = false; continue }
         if flags && (a == "-h" || a == "--help") { return Options { command: .Help } }
+        if flags && a.contains("=") {
+            let name = flag_name(a)
+            if name == "--key" || name == "--ignore" {
+                fail Usage { why: "use $name VALUE with a space instead of '='" }
+            }
+            fail Usage { why: "unexpected flag $name for --diff" }
+        }
         if flags && a == "--json" && !o.json { o.json = true; continue }
-        if flags && a.starts_with("-") { fail Usage { why: "unexpected flag ${flag_name(a)} for --diff" } }
+        if flags && a == "--summary" && !o.diff_summary { o.diff_summary = true; continue }
+        if flags && a == "--exit-code" && !o.diff_exit_code { o.diff_exit_code = true; continue }
+        if flags && a == "--handle" && !o.diff_handle { o.diff_handle = true; continue }
+        if flags && a == "--unwrap-mcp" && !o.unwrap_mcp { o.unwrap_mcp = true; continue }
+        if flags && a == "--key" && o.diff_key.is_none() {
+            if i >= args.len() { fail Usage { why: "--key needs a field name" } }
+            let k = args[i].clone()
+            i += 1
+            if k.is_empty() { fail Usage { why: "--key needs a non-empty field name" } }
+            o.diff_key = .Some(k)
+            continue
+        }
+        if flags && a == "--ignore" {
+            if i >= args.len() { fail Usage { why: "--ignore needs a path like .elapsed_ms or /elapsed_ms" } }
+            let p = args[i].clone()
+            i += 1
+            if !valid_ignore_path(p) { fail Usage { why: "invalid --ignore path, use .field or /field" } }
+            o.diff_ignores.push(p)
+            continue
+        }
+        if flags && a != "-" && a.starts_with("-") { fail Usage { why: "unexpected flag ${flag_name(a)} for --diff" } }
         o.files.push(a.clone())
     }
     if o.files.len() != 2 { fail Usage { why: "--diff needs two JSON files, as in bjq --diff a.json b.json" } }
+    if o.files[0] == "-" && o.files[1] == "-" { fail Usage { why: "--diff accepts '-' for stdin on at most one side" } }
     o
 }
 
@@ -162,6 +197,8 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Usage } {
             "schema" => r.o.command = .Schema,
             "--schema" => { r.o.command = .Schema; r.o.outline = true },
             "--require" | "--recipe" | "--list-recipes" => return r.inspect()?,
+            "--project" => return r.parse_project()?,
+            "mcp" => return r.parse_mcp()?,
             "--diff" if !preview_args(args) => return compare_args(args)?,
             "torture-check" => return parse_torture(args)?,
             "help" => { r.o.command = .Help; return r.o },
@@ -210,20 +247,26 @@ fn ArgReader.settle(mut r: ArgReader) fails { Usage } {
     }
     if r.o.raw_input {
         if r.o.syntax != Syntax.Auto { fail Usage { why: "--raw-input reads plain text, so it does not go with --json, --toml or --yaml" } }
+        if r.o.unwrap_mcp { fail Usage { why: "--unwrap-mcp reads JSON, so it does not go with --raw-input" } }
         r.o.syntax = .Raw
+    }
+    if r.o.unwrap_mcp && (r.o.syntax == Syntax.Toml || r.o.syntax == Syntax.Yaml) {
+        fail Usage { why: "--unwrap-mcp reads JSON, so it does not go with --toml or --yaml" }
     }
     if !r.o.in_place && !r.o.dry_run { return }
     r.o.command = .Edit
     if r.o.files.is_empty() || r.o.files.contains("-") { fail Usage { why: "--in-place and --dry-run need a file to edit" } }
     if r.o.filter.is_none() && r.o.filter_file.is_none() { fail Usage { why: "no filter given" } }
-    for (on, flag) in [(r.o.raw_input, "--raw-input"), (r.o.raw, "--raw-output"), (r.o.no_input, "--null-input"), (r.o.slurp, "--slurp"), (r.o.status, "--exit-status")] {
+    for (on, flag) in [(r.o.raw_input, "--raw-input"), (r.o.raw, "--raw-output"), (r.o.no_input, "--null-input"), (r.o.slurp, "--slurp"), (r.o.status, "--exit-status"), (r.o.unwrap_mcp, "--unwrap-mcp"), (r.o.jsonl_stream, "--jsonl-stream")] {
         if on { fail Usage { why: "$flag does not go with --in-place" } }
     }
 }
 
-pub const HELP: str = "bjq 1.2.0 - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
+pub const HELP: str = "bjq 1.3.0 - query, summarize, diff, project and edit JSON, JSONL, TOML and YAML with jq filters
 
   bjq [FLAGS] FILTER [FILE...]       query files or standard input
+  bjq --project EXPR|RECIPE [FILE..] in-memory JSON/MCP projection (auto-unwraps MCP, zero temp files)
+  bjq mcp [SUBCMD|FILTER] [FILE...]  MCP response projection/diff/schema/require/recipe (--unwrap-mcp)
   bjq --require .a --require .b[0]   check each input, silent on success (files or stdin)
   bjq --schema --compact [FILE]      sample keys and lengths, up to 20 lines, depth 3
   bjq --recipe NAME [FILE...]        one compact JSON summary per input
@@ -231,9 +274,13 @@ pub const HELP: str = "bjq 1.2.0 - query, summarize and edit JSON, JSONL, TOML a
   bjq -i FILTER FILE...              edit files in place, all or nothing for each file
   bjq --schema [FILE] [--json]       infer types and array lengths (default stdin)
                                      --max-depth N limits nesting (default 6)
-  bjq --diff A.json B.json [--json]  list added, removed and changed paths by array index
-                                     ignore object key order. Exit 0 equal, 1 different,
-                                     2 invalid input or usage. Both commands are bjq only.
+  bjq --diff A B [FLAGS]             compare JSON values (files, '-' stdin, or HandleEnvelopes)
+                                     --key FIELD aligns object arrays by key field
+                                     --ignore PATH (repeatable) ignores .dotpath or /json/pointer
+                                     --handle requires valid bsafe.handle.HandleEnvelope inputs
+                                     --unwrap-mcp unwraps MCP result.content[0].text JSON first
+                                     --summary, --json, --exit-code emit structured summary
+                                     Exit 0 equal, 1 different, 2 usage, 3 fenced, 5 parse/key error.
                                      Use --diff -- A B for literal filenames.
   bjq schema FILE... [--max-depth N] [--json]
                                      summarize files together (- reads stdin)
@@ -242,6 +289,8 @@ pub const HELP: str = "bjq 1.2.0 - query, summarize and edit JSON, JSONL, TOML a
 
 Input     .toml, .yaml and .yml files are read as such, all else as JSON or JSONL.
   --json --toml --yaml               name the format of the input
+  --unwrap-mcp                       unwrap MCP result.content[0].text JSON in memory
+  --jsonl-stream                     stream compact unbuffered JSONL line by line
   -n, --null-input                   run once with null; read with input and inputs
   -s, --slurp                        read all inputs into one array
   -R, --raw-input                    each line is a string

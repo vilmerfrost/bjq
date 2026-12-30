@@ -1,4 +1,4 @@
-# AGENTS.md: `bjq` v1.2.0
+# AGENTS.md: `bjq` v1.3.0
 
 ## Rule #1: run `blood guide` first
 
@@ -13,7 +13,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - `bjq --require .a --require '.b[0]'` checks every value. Never compile paths as filters. Missing or null paths all appear on stderr and exit 1. Success is silent.
 - `bjq --list-recipes [--json]` lists the same registry used by `bjq --recipe NAME [FILE...]`. Keep MCP environment values out of the result. A pin without an installed version has unknown alignment.
 - Preserve earlier runtime errors with `-e` and recipes. Plain filters follow jq's last-input status. Escape terminal controls in diagnostics and keep explicit raw output unchanged.
-- `bjq --diff A B [--json]` compares one JSON value per file. Compare arrays by index and object members by key. Exit 0 for equal, 1 for different, 2 for invalid JSON or usage and 3 for a fenced file. Use `--diff -- A B` for literal names.
+- `bjq --diff A B [--key FIELD] [--ignore PATH]... [--handle] [--unwrap-mcp] [--summary] [--json] [--exit-code]` compares JSON values from files, `-` stdin (at most one side), or `bsafe.handle.HandleEnvelope` handles. Keep plain `bjq --diff A B [--json]` compatible (`[]` / array output, exit 2 on bad JSON). With structured flags, `-` stdin, or handle envelopes, `--json` emits `{equal, added_count, removed_count, changed_count, unchanged_count, changes}` and malformed JSON or missing/duplicate `--key` exits 5 without secret echo. Exit 3 for fenced files. Use `--diff -- A B` for literal names.
+- `bjq --project EXPR|RECIPE [--jsonl-stream] [FILE...]` and `bjq mcp ...` project JSON/MCP responses in memory with zero temp files, auto-unwrapping `result.content[0].text` when valid JSON (failing closed with exit 5 on malformed structured JSON). `--unwrap-mcp` also composes with filters, `--require`, `--schema`, `--recipe`, and `--diff`.
 - `bjq -r '.a.b' FILE` works on JSON, JSONL, TOML and YAML alike. The ending of the name decides; `--toml`, `--yaml` and `--json` overrule it.
 - `bjq -i '.a.b = 1' FILE` changes the file. Add `--dry-run` to see the result or `--diff` for two lines of context. Both prevent writes. TOML and YAML keep their comments.
 - Use `--raw-output0` for NUL-separated output. Explicit halt codes take priority over `-e`.
@@ -35,12 +36,13 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `prelude.blood`, `native.blood` | Functions in the language itself, and functions in Blood |
 | `pattern.blood`, `format.blood`, `date.blood` | Regular expressions, `@csv` and the like, dates |
 | `shape.blood` | Shared inference, `schema` shorthand and `--schema` outline |
-| `compare.blood` | Read-only `--diff A B` with an explicit stack and full paths |
+| `compare.blood`, `diff_struct.blood` | Read-only `--diff A B`, structured diff (`--key`, `--ignore`, `--handle`, `-`, `--unwrap-mcp`) with explicit stack |
+| `project.blood` | Zero-temp-file in-memory MCP unwrap (`--unwrap-mcp`), `--project`, `bjq mcp`, and pure `project_jsonl` |
 | `change.blood` | Changes for an editor, including array alignment |
 | `toml_edit.blood`, `yaml_edit.blood` | Those changes applied to the text of a file. Pure |
 | `edit.blood` | `-i`: the folder lock, the temporary file, the rename. The only code that writes |
 | `diagnostic.blood`, `preview.blood` | Builtin hints and unified diffs |
-| `parity.blood`, `torture.blood`, `torture_v*.blood` | 388 recorded jq cases and the torture suite, including agent commands in `torture_v120.blood` |
+| `parity.blood`, `torture.blood`, `torture_v*.blood` | 388 recorded jq cases and the 61-check torture suite, including v1.3.0 checks in `torture_v130.blood` |
 
 ## Rules for changes
 
@@ -60,7 +62,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - An error never quotes a fenced file. Every way to open a file goes through `access.blood`. Refuse Git hooks and multiple
   hard links. Hold the folder lock from before reading the edit target until after the rename.
 - Telemetry labels are constants, never a word from outside.
-- Use Blood `0.0.28` with `bsafe` and `btelemetry` `0.3.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
+- Use Blood `0.0.28` with `bsafe` and `btelemetry` `0.4.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
 - Keep strict numeric tokens and exact decimal comparison local to file comparison. Query filters retain jq grammar. Preserve `-i --diff` and `--dry-run --diff` as unified previews.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md and the help text change with the behavior, in the same commit.
@@ -68,12 +70,13 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test  # 0 findings, 54/54
-blood build --release -o ./bjq && ./bjq torture-check --all       # 57/57
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test  # 0 findings, 59/59
+blood build --release -o ./bjq && ./bjq torture-check --all       # 61/61
 # Linux release build for the 4096 KiB streaming check
 blood build --release --opt s --lto full -o ./bjq && ./bjq torture-check --all
 bsynth scan --repo . --json                                    # 0 hazards
 blint check --repo . --pack blood                              # 0 findings
+blint check --repo . --pack docs                               # 0 findings
 ```
 
 The suite compares the record with jq on `PATH` when available. It skips the bloodtools jq shim. Linux needs `clang` and `lld`.

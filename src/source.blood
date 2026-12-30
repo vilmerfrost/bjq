@@ -11,6 +11,7 @@ pub struct BadInput { why: str, fenced: bool = false, fatal: bool = false }
 
 pub linear struct Source {
     files: Vec<str>, syntax: Syntax,
+    unwrap_mcp: bool = false,
     /// Resolve Auto once per input, never once per JSONL record.
     current: Syntax = .Json,
     next_file: u64 = 0,
@@ -23,6 +24,10 @@ pub linear struct Source {
 
 /// Without files the input is standard input.
 pub fn Source.new(files: Vec<str>, syntax: Syntax) -> Source { Source { files: files.clone(), syntax } }
+
+pub fn Source.new_mcp(files: Vec<str>, syntax: Syntax, unwrap_mcp: bool) -> Source {
+    Source { files: files.clone(), syntax, unwrap_mcp }
+}
 
 /// An input that is in memory already.
 pub fn Source.of_bytes(name: str, data: [u8], syntax: Syntax) -> Source {
@@ -125,7 +130,15 @@ pub fn Source.read(mut s: Source, mut h: Heap) -> Option<Val> needs { std.sys.Fs
         if !s.open { if !s.advance()? { return .None } }
         let kind = s.current
         let found = match kind { .Raw => s.read_line(mut h)?, .Toml | .Yaml => { s.read_document(kind, mut h)?; Option<Val>.None }, _ => s.read_value(mut h)? }
-        if found is .Some(_) { return found }
+        if found is .Some(v) {
+            if s.unwrap_mcp {
+                let unwrapped = try { unwrap_mcp_val(v, mut h)? } catch {
+                    BadJson { why, .. } => fail BadInput { why, fatal: true },
+                }
+                return .Some(unwrapped)
+            }
+            return .Some(v)
+        }
         s.count_lines()
         s.close_file()
     }

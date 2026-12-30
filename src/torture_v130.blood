@@ -1,0 +1,182 @@
+namespace bjq
+
+// Torture checks #58-#61 for bjq v1.3.0 (F77 structural diff, keyed arrays,
+// zero-temp-file MCP/pipeline projection, and cold latency gate).
+
+fn sample_handle(id: str, payload: str) -> str {
+    let env = bsafe.handle.HandleEnvelope {
+        kind: .Check,
+        handle_id: id.clone(),
+        repo_hash: "0123456789abcdef",
+        tree_hash: "fedcba9876543210",
+        created_epoch_ms: 1_700_000_000_000,
+        ok: true,
+        summary: "ok",
+        payload_json: payload.clone(),
+    }
+    bsafe.handle.encode_envelope(env) ?? ""
+}
+
+fn diff_v130_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let a = r#"{"a":1,"nested":{"y":true,"x":"hi"},"elapsed_ms":12,"meta":{"ts":100,"pid":42}}"#
+    let b = r#"{"meta":{"pid":99,"ts":200},"nested":{"x":"hi","y":true},"a":1.0,"elapsed_ms":88}"#
+    c.put("a.json", a)?
+    c.put("b.json", b)?
+
+    // Repeatable --ignore (dotpath + JSON Pointer + ..anywhere) makes volatile fields equal (exit 0)
+    let eq = c.bjq(["--diff", "a.json", "b.json", "--ignore", ".elapsed_ms", "--ignore", "/meta/ts", "--ignore", "..pid", "--json", "--exit-code"], "")?
+    c.expect(eq.code == 0 && eq.err == "", "ignored diff gave ${eq.code} ${eq.out}${eq.err}")
+    c.gives(["-c", "[.equal,.added_count,.removed_count,.changed_count,.unchanged_count,(.changes|length)]"], eq.out, "[true,0,0,0,3,0]\n")?
+
+    // Stdin '-' on left and right
+    let left_in = c.bjq(["--diff", "-", "b.json", "--ignore", ".elapsed_ms", "--ignore", "/meta/ts", "--ignore", "..pid", "--json"], a)?
+    c.expect(left_in.code == 0 && left_in.out.contains("\"equal\":true"), "stdin left diff failed: ${left_in.code} ${left_in.out}${left_in.err}")
+    let right_in = c.bjq(["--diff", "a.json", "-", "--json"], r#"{"a":"1","nested":{"y":true,"x":"hi"},"elapsed_ms":12,"meta":{"ts":100,"pid":42}}"#)?
+    c.expect(right_in.code == 1 && right_in.err == "", "type mismatch stdin right failed: ${right_in.code} ${right_in.out}${right_in.err}")
+    c.gives(["-c", "[.equal,.changed_count,.changes[0].path,.changes[0].old,.changes[0].new]"], right_in.out, "[false,1,\".a\",1,\"1\"]\n")?
+
+    // bsafe.handle.HandleEnvelope auto-extract and explicit --handle
+    let h1 = sample_handle("h-1", r#"{"status":"ok","items":[1,2],"elapsed_ms":5}"#)
+    let h2 = sample_handle("h-2", r#"{"items":[1,2],"status":"ok","elapsed_ms":9}"#)
+    let h3 = sample_handle("h-3", r#"{"items":[1,3],"status":"ok","elapsed_ms":9}"#)
+    c.put("h1.json", "$h1\n")?
+    c.put("h2.json", "$h2\n")?
+    c.put("h3.json", "$h3\n")?
+    let auto_h = c.bjq(["--diff", "h1.json", "h2.json", "--ignore", ".elapsed_ms", "--json"], "")?
+    c.expect(auto_h.code == 0 && auto_h.out.contains("\"equal\":true"), "auto HandleEnvelope diff failed: ${auto_h.code} ${auto_h.out}${auto_h.err}")
+    let strict_h = c.bjq(["--diff", "--handle", "h1.json", "h3.json", "--ignore", ".elapsed_ms", "--json"], "")?
+    c.expect(strict_h.code == 1 && strict_h.out.contains("\".items[1]\""), "strict HandleEnvelope diff failed: ${strict_h.code} ${strict_h.out}${strict_h.err}")
+
+    // Tampered handle tag fails closed (exit 5) with zero secret echo
+    let orig_h = sample_handle("h-sec", r#"{"note":"plain"}"#)
+    let secret_h = orig_h.replace("plain", "SECRET")
+    c.expect(secret_h != orig_h, "tamper setup did not modify handle")
+    c.put("bad_h.json", "$secret_h\n")?
+    let bad_h = c.bjq(["--diff", "--handle", "bad_h.json", "h2.json", "--json"], "")?
+    c.expect(bad_h.code == 5 && bad_h.out == "" && !bad_h.err.contains("SECRET") && bad_h.err.contains("tag"), "tampered handle gave ${bad_h.code} ${bad_h.err}")
+
+    // Truncated JSON on stdin or structured diff NEVER false-equals, exits 5, zero secret echo
+    let trunc = c.bjq(["--diff", "-", "a.json", "--json"], "{\"secret\":\"SECRET\"")?
+    c.expect(trunc.code == 5 && trunc.out == "" && !trunc.err.contains("SECRET"), "truncated JSON gave ${trunc.code} ${trunc.out}${trunc.err}")
+
+    // Two '-' inputs refused (exit 2); fenced file refused (exit 3) without echoing secret
+    c.refuses(2, "stdin", ["--diff", "-", "-"])?
+    c.put(".env", "{\"token\":\"SECRET\"}\n")?
+    let fenced = c.bjq(["--diff", "--handle", ".env", "h1.json"], "")?
+    c.expect(fenced.code == 3 && fenced.err.contains("off limits") && !fenced.err.contains("SECRET"), "fenced diff leaked")
+}
+
+fn diff_keyed_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let left = r#"{"rows":[{"id":1,"name":"alpha","score":10,"ts":1},{"id":2,"name":"beta","score":20,"ts":2},{"id":3,"name":"gamma","score":30,"ts":3}]}"#
+    let right_same = r#"{"rows":[{"id":3,"name":"gamma","score":30,"ts":9},{"id":1.0,"name":"alpha","score":10,"ts":8},{"id":2,"name":"beta","score":20,"ts":7}]}"#
+    let right_diff = r#"{"rows":[{"id":3,"name":"gamma","score":30,"ts":3},{"id":1,"name":"alpha","score":15,"ts":1},{"id":4,"name":"delta","score":40,"ts":4}]}"#
+    c.put("left.json", left)?
+    c.put("right_same.json", right_same)?
+    c.put("right_diff.json", right_diff)?
+
+    // Reordered array + ignored volatile field -> equal, unchanged_count=3
+    let eq = c.bjq(["--diff", "left.json", "right_same.json", "--key", "id", "--ignore", ".rows[*].ts", "--json"], "")?
+    c.expect(eq.code == 0 && eq.err == "", "reordered keyed equal gave ${eq.code} ${eq.out}${eq.err}")
+    c.gives(["-c", "[.equal,.unchanged_count,(.changes|length)]"], eq.out, "[true,3,0]\n")?
+
+    // Added (id=4), removed (id=2), changed (id=1.score: 10->15), unchanged (id=3)
+    let diff = c.bjq(["--diff", "left.json", "right_diff.json", "--key", "id", "--json", "--exit-code"], "")?
+    c.expect(diff.code == 1 && diff.err == "", "keyed diff gave ${diff.code} ${diff.out}${diff.err}")
+    c.gives(["-c", "[.equal,.added_count,.removed_count,.changed_count,.unchanged_count]"], diff.out, "[false,1,1,1,1]\n")?
+    c.gives(["-c", "[.changes[] | select(.kind==\"changed\") | [.path,.old,.new]][0]"], diff.out, "[\".rows[id=1].score\",10,15]\n")?
+
+    // Duplicate key error (exit 5) with clear diagnostic and zero secret echo
+    c.put("dup.json", r#"[{"id":"k1","secret":"SECRET"},{"id":"k1","secret":"SECRET"}]"#)?
+    c.put("one.json", r#"[{"id":"k1"}]"#)?
+    let dup = c.bjq(["--diff", "dup.json", "one.json", "--key", "id", "--json"], "")?
+    c.expect(dup.code == 5 && dup.out == "" && dup.err.contains("duplicate key") && !dup.err.contains("SECRET"), "dup key gave ${dup.code} ${dup.err}")
+
+    // Missing key error (exit 5)
+    c.put("missing.json", r#"[{"name":"no-id","secret":"SECRET"}]"#)?
+    let miss = c.bjq(["--diff", "missing.json", "one.json", "--key", "id", "--json"], "")?
+    c.expect(miss.code == 5 && miss.out == "" && miss.err.contains("missing") && !miss.err.contains("SECRET"), "missing key gave ${miss.code} ${miss.err}")
+}
+
+fn mcp_project_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let mcp1 = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"schema_version\":\"bsynth.scan.v1\",\"elapsed_ms\":6,\"total_hazards\":0,\"shown_findings\":0,\"findings\":[]}"}]}}"#
+    let mcp2 = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"schema_version\":\"bsynth.scan.v1\",\"elapsed_ms\":18,\"total_hazards\":1,\"shown_findings\":1,\"findings\":[{\"rule\":\"R1\"}]}"}]}}"#
+    c.put("mcp1.json", "$mcp1\n")?
+    c.put("mcp2.json", "$mcp2\n")?
+
+    // Dedicated empty TMPDIR: assert ZERO temp files are created during projection, unwrap, or diff!
+    let tmp_dir = "${c.dir}/tmp_watch"
+    std.sys.Fs.make_dir_all(tmp_dir)?
+    let env: Vec<str> = ["BLOODTOOLS_TELEMETRY=0", "TMPDIR=$tmp_dir"]
+
+    // --project with recipe + --unwrap-mcp
+    let p_rec = c.command([c.exe.clone(), "--project", "blood-receipt", "mcp1.json"], "", env)?
+    c.expect(p_rec.code == 0 && p_rec.err == "" && p_rec.out == "{\"verdict\":\"PASS\",\"ok\":true,\"status\":null,\"elapsed_ms\":6,\"coverage\":null,\"truncated\":false,\"error_count\":0}\n", "project blood-receipt gave ${p_rec.code} ${p_rec.out}${p_rec.err}")
+
+    // --unwrap-mcp with --recipe, --require, --schema, filter, and --diff
+    let r_rec = c.command([c.exe.clone(), "--recipe", "blood-receipt", "--unwrap-mcp", "mcp1.json"], "", env)?
+    c.expect(r_rec.code == 0 && r_rec.out == p_rec.out, "recipe --unwrap-mcp mismatch")
+
+    let req_ok = c.command([c.exe.clone(), "--require", ".total_hazards", "--require", ".findings", "--unwrap-mcp", "mcp1.json"], "", env)?
+    c.expect(req_ok.code == 0 && req_ok.out == "" && req_ok.err == "", "require --unwrap-mcp failed: ${req_ok.code} ${req_ok.err}")
+
+    let req_bad = c.command([c.exe.clone(), "--require", ".missing_field", "--unwrap-mcp", "mcp1.json"], "", env)?
+    c.expect(req_bad.code == 1 && req_bad.err.contains(".missing_field"), "require --unwrap-mcp missed error")
+
+    let sch = c.command([c.exe.clone(), "--schema", "--compact", "--unwrap-mcp", "mcp1.json"], "", env)?
+    c.expect(sch.code == 0 && sch.out.contains("total_hazards: number"), "schema --unwrap-mcp failed: ${sch.out}")
+
+    let md = c.command([c.exe.clone(), "--diff", "mcp1.json", "mcp2.json", "--unwrap-mcp", "--ignore", ".elapsed_ms", "--json"], "", env)?
+    c.expect(md.code == 1 && md.err == "", "diff --unwrap-mcp failed: ${md.code} ${md.out}${md.err}")
+    c.gives(["-c", "[.equal,.changed_count,.added_count]"], md.out, "[false,2,1]\n")?
+
+    // --project with --jsonl-stream and bjq mcp subcommand
+    let stream = "$mcp1\n$mcp2\n"
+    let s_out = c.bjq(["--project", "{hazards:.total_hazards}", "--jsonl-stream"], stream)?
+    c.expect(s_out.code == 0 && s_out.out == "{\"hazards\":0}\n{\"hazards\":1}\n", "jsonl-stream gave ${s_out.code} ${s_out.out}${s_out.err}")
+
+    let m_out = c.bjq(["mcp", ".total_hazards", "mcp2.json"], "")?
+    c.expect(m_out.code == 0 && m_out.out == "1\n", "bjq mcp gave ${m_out.code} ${m_out.out}${m_out.err}")
+
+    // Zero temp files written in TMPDIR or working dir
+    c.expect(std.sys.Fs.list(tmp_dir)?.is_empty(), "temp file created in TMPDIR during in-memory projection")
+    for e in std.sys.Fs.list(c.dir)? { c.expect(!e.name.starts_with(".bjq-"), "leftover .bjq-* temp file: ${e.name}") }
+
+    // Malformed MCP inner JSON fails closed (exit 5) without secret echo
+    let bad_mcp = r#"{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"{\"token\":\"SECRET\""}]}}"#
+    let fail_mcp = c.bjq(["--project", "."], bad_mcp)?
+    c.expect(fail_mcp.code == 5 && fail_mcp.out == "" && !fail_mcp.err.contains("SECRET"), "broken MCP text gave ${fail_mcp.code} ${fail_mcp.err}")
+
+    // Conflicting flags fail closed (exit 2) and fenced file fails closed (exit 3)
+    c.refuses(2, "--unwrap-mcp", ["--unwrap-mcp", "--toml", "."])?
+    c.put(".env", "{\"token\":\"SECRET\"}\n")?
+    let f_mcp = c.bjq(["--project", ".", ".env"], "")?
+    c.expect(f_mcp.code == 3 && f_mcp.err.contains("off limits") && !f_mcp.err.contains("SECRET"), "fenced --project leaked")
+}
+
+fn v130_latency_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.json", r#"{"rows":[{"id":1,"v":"a","ts":1},{"id":2,"v":"b","ts":2},{"id":3,"v":"c","ts":3}]}"#)?
+    c.put("b.json", r#"{"rows":[{"id":3,"v":"c","ts":9},{"id":1,"v":"a2","ts":8},{"id":4,"v":"d","ts":7}]}"#)?
+    c.put("mcp.json", r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"schema_version\":\"bsynth.scan.v1\",\"elapsed_ms\":5,\"total_hazards\":0,\"shown_findings\":0,\"findings\":[]}"}]}}"#)?
+
+    let runs: u64 = 11
+    let diff_ns: Vec<u64> = []
+    let proj_ns: Vec<u64> = []
+    for _ in 0..runs {
+        let t0 = std.perf.now_ns()
+        let r1 = c.bjq(["--diff", "a.json", "b.json", "--key", "id", "--ignore", ".rows[*].ts", "--json"], "")?
+        diff_ns.push(std.perf.now_ns() - t0)
+        c.expect(r1.code == 1, "latency diff exited ${r1.code}")
+
+        let t1 = std.perf.now_ns()
+        let r2 = c.bjq(["--project", "blood-receipt", "mcp.json"], "")?
+        proj_ns.push(std.perf.now_ns() - t1)
+        c.expect(r2.code == 0, "latency project exited ${r2.code}")
+    }
+    diff_ns.sort()
+    proj_ns.sort()
+    let diff_us = diff_ns[runs / 2] / 1000
+    let proj_us = proj_ns[runs / 2] / 1000
+    c.note = "cold median: --diff --key ${diff_us} us, --project ${proj_us} us"
+    c.expect(diff_us < 50_000, "--diff cold median ${diff_us} us >= 50000 us")
+    c.expect(proj_us < 50_000, "--project cold median ${proj_us} us >= 50000 us")
+}

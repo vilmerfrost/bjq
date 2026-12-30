@@ -19,7 +19,7 @@ priv fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
 priv fn label(c: Command) -> str {
     match c {
         .Query => "query", .Edit => "edit", .Schema => "schema", .Compare => "diff",
-        .Require => "require", .Recipe => "recipe", .Recipes => "list-recipes",
+        .Require => "require", .Recipe => "recipe", .Recipes => "list-recipes", .Project => "project",
         .Torture => "torture", .Help => "help", .Version => "version",
     }
 }
@@ -36,6 +36,7 @@ priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, s
                 .Recipes => list_recipes(o.json)?,
                 .Compare => compare_files(o)?,
                 .Edit => edit(o)?,
+                .Project => try_project_fast(o)? ?? query(o)?,
                 _ => query(o)?,
             }
         } catch {

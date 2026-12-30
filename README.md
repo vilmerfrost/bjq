@@ -1,14 +1,15 @@
-# bjq 1.2.0
+# bjq 1.3.0
 
-`jq` for JSON, JSONL, TOML and YAML that also edits files in place and shows their shape in a few tokens. Made for coding
-agents. One binary in pure Blood `0.0.28` for macOS (arm64) and Linux (x86_64).
+`jq` for JSON, JSONL, TOML and YAML that also diffs, projects MCP responses in memory, edits files in place and shows their
+shape in a few tokens. Made for coding agents. One binary in pure Blood `0.0.28` for macOS (arm64) and Linux (x86_64).
 
 ```sh
 bjq -r '.jobs | keys[]' ci.yml                     # the jq language on YAML and TOML too
 bjq -c 'select(.level == "error")' log.jsonl       # a stream of any length in 4 MiB
 bjq -i '.limits.requests = 200' app.toml           # a safe edit that keeps comments and layout
 bjq --schema log.jsonl                             # inspect types and array lengths
-bjq --diff before.json after.json                  # compare values by path
+bjq --diff before.json after.json --key id --json  # structural diff with keyed array alignment
+bjq --project blood-receipt mcp-response.json      # zero-temp-file MCP unwrap and projection
 ```
 
 - **It prints what jq prints.** 388 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
@@ -45,6 +46,8 @@ combines three inputs in order. Output defaults to JSON.
 | `--arg`, `--argjson`, `--rawfile`, `--slurpfile` | Variables: `--arg NAME TEXT` becomes `$NAME` |
 | `--args`, `--jsonargs` | What follows the filter goes to `$ARGS.positional` |
 | `-f FILE` | Read the filter from a file |
+| `--unwrap-mcp` | Unwrap MCP JSON-RPC `result.content[0].text` (or `content[0].text`) JSON in memory before querying, requiring, summarizing, running a recipe or diffing |
+| `--jsonl-stream` | Stream compact unbuffered JSONL line by line in constant memory |
 | `--unbuffered` | Write each result at once |
 
 An unknown flag is an error that names the flag without repeating an attached `=VALUE`. `bjq --help` has the full list.
@@ -115,26 +118,58 @@ Use `-s` to collect multiple inputs into one array. Recipe output escapes termin
 | `hub-version` | Shows hub_version, tool_count and unhealthy tool names from `bloodtools versions --json`. |
 | `pin-status` | Reads a pin, a doctor report or a pair. Compares versions with or without a leading v. A warning means misalignment. With one version and no warning, aligned is null. |
 
-## Compare two JSON files
+## Compare two JSON values
 
-`bjq --diff A.json B.json [--json]` compares one JSON value per file. Object key order and whitespace do not matter.
-Arrays compare by index. Numbers compare by decimal value, so `1` equals `1.0` and differs from `1.00000000000000001`.
-A missing key differs from a key with value `null`. A new or removed subtree gets one entry.
+`bjq --diff A B [--key FIELD] [--ignore PATH]... [--handle] [--unwrap-mcp] [--summary] [--json] [--exit-code]` compares two
+JSON values from files, `-` for standard input (at most one side), or `bsafe.handle.HandleEnvelope` handles. Object key order
+and whitespace do not matter. Numbers compare by exact decimal value, so `1` equals `1.0` and differs from
+`1.00000000000000001`. Types remain distinct (`1`, `"1"`, `true`, `null`). A missing key differs from a key with value `null`.
 
 ```text
 $ bjq --diff before.json after.json
 changed .users[2].role
 removed .legacy
 added .active
+
+$ bjq --diff before.json after.json --key id --ignore .elapsed_ms --json --exit-code
+{"equal":false,"added_count":1,"removed_count":1,"changed_count":1,"unchanged_count":1,"changes":[...]}
 ```
 
-The root path is `.`. A key containing a dot prints as `."a.b"`. Use `--json` for an array of records such as
-`{"kind":"changed","path":".users[2].role"}`. Equal files print nothing in text mode and `[]` in JSON mode.
-Exit 0 means equal, 1 means different and 2 means invalid input or usage. The file fence still returns 3.
+- **Keyed array diff (`--key FIELD`):** Aligns arrays of objects by `FIELD` regardless of element order, reporting `added`,
+  `removed`, per-field `changed` (`old`/`new`), and `unchanged_count`. Non-object arrays still compare by index. Missing,
+  non-scalar or duplicate keys fail closed with exit 5.
+- **Ignore paths (`--ignore PATH`, repeatable):** Accepts dotpaths (`.elapsed_ms`, `.meta.ts`, `.items[*].ts`, `..pid`) and
+  JSON Pointers (`/meta/ts`, `/items/*/ts`).
+- **Handle envelopes (`--handle`):** Valid `bsafe.handle.HandleEnvelope` inputs are automatically extracted to their
+  `payload_json`; pass `--handle` to require valid envelopes and reject tampered tags or plain JSON with exit 5.
+- **MCP responses (`--unwrap-mcp`):** Unwraps `result.content[0].text` JSON in memory before comparing.
+- **Output & exits:** Plain `bjq --diff A B [--json]` prints one path per line (or `[{"kind":...,"path":...}]` with `--json`)
+  and exits 0 equal, 1 different, 2 invalid input or usage, 3 fenced file. With any structured flag (`--key`, `--ignore`,
+  `--handle`, `--unwrap-mcp`, `--summary`, `--exit-code`), `-` stdin, or handle envelopes, `--json` emits the summary object
+  (`equal`, `added_count`, `removed_count`, `changed_count`, `unchanged_count`, `changes`) and malformed/truncated JSON or key
+  errors exit 5 without echoing secrets.
 
 Put this bjq extension first. For a unified edit preview, use `-i --diff FILTER FILE` or `--dry-run --diff FILTER FILE`.
 The older `--diff . FILE` and dot updates such as `--diff '.x = 2' FILE` still preview edits.
 Use `--diff -- A B` to treat both names literally.
+
+## In-memory MCP and pipeline projection
+
+```sh
+mcp_call | bjq --project blood-receipt
+mcp_call | bjq --project '{id, ok}' --jsonl-stream
+mcp_call | bjq mcp --require .ok --require .items
+bjq mcp --diff resp-a.json resp-b.json --ignore .elapsed_ms --json
+```
+
+`bjq --project EXPR|RECIPE [FILE...]` projects JSON or JSONL directly in memory with **zero temporary files**. It accepts
+either a built-in recipe name (such as `blood-receipt`) or any jq filter, automatically enables `--unwrap-mcp`, and writes
+compact single-line ASCII-safe JSON. Add `--jsonl-stream` to flush each projected line immediately.
+
+`bjq mcp ...` runs `--project`, `--diff`, `--recipe`, `--require`, `--schema`, `schema` or a filter with `--unwrap-mcp` enabled.
+`--unwrap-mcp` also composes directly with any filter, `--require`, `--schema`, `--recipe` or `--diff`. Structured JSON inside
+`result.content[0].text` that is truncated or malformed fails closed with exit 5 and never echoes raw input or secrets.
+Conflicting flags (such as `--unwrap-mcp` with `--toml`, `--yaml`, `-R` or `-i`) exit 2.
 
 ## Edit
 
@@ -228,7 +263,7 @@ report each error on stderr and use the last input's status as jq does. Explicit
 
 Every path is held against the fence of [bsafe](https://github.com/vilmerfrost/bsafe), as written and as it resolves. Environment
 files, private keys, credential files, Git hooks under `.git/hooks` and regular files with multiple hard links are refused with
-exit 3. This also applies to `schema`, `--schema`, `--require`, `--recipe`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
+exit 3. This also applies to `schema`, `--schema`, `--require`, `--recipe`, `--project`, `mcp`, `-i`, `--dry-run`, `--diff`, `-f`, `--rawfile` and `--slurpfile`. Refusals omit the path.
 This keeps an agent from an accident. Text that comes in through standard input is not checked.
 
 ## Speed
@@ -256,7 +291,7 @@ machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (54 tests), then `./bjq torture-check --all` (57 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (59 tests), then `./bjq torture-check --all` (61 checks). See [AGENTS.md](AGENTS.md).
 The suite skips the bloodtools `jq` shim when looking for a reference jq on `PATH`.
 
 ## Credits
