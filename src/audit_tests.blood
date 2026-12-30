@@ -72,6 +72,8 @@ test "environment constants survive resets and are absent from ordinary programs
 
 test "regex reuses patterns and keeps longest match captures" {
     assert results(r#""ab"|match("(?x)a(?=b)|ab # comment";"l").string"#, "null")? == "\"ab\""
+    assert results(r#""ab"|match("(?ix)a(?=b)|ab # comment";"l").string"#, "null")? == "\"ab\""
+    assert results(r#""ab"|match("(?x)a(?=b) # c\n|(?-x)ab";"l").string"#, "null")? == "\"ab\""
     assert results(r#""a\nb"|test("a.b";"m")"#, "null")? == "true"
     assert results(r#""ab abb"|[match("a|b+";"lg")|[.offset,.string]]"#, "null")? == "[[4,\"bb\"]]"
     assert results(r#""ab"|match("(?<x>a|ab)";"l").captures[0].string"#, "null")? == "\"ab\""

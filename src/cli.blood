@@ -254,6 +254,8 @@ Variables
   --slurpfile NAME FILE              $$NAME is an array of the values in a file
   --args, --jsonargs                 what follows the filter goes to $$ARGS.positional
   -f, --from-file FILE               read the filter from a file
+Regex     l picks the longest match. Use (?ix) for case-insensitive extended mode,
+          (?-x) to disable extended mode or (?x:...) to limit it to one group.
 Editing
   -i, --in-place                     replace the file with the result
   --dry-run                          print what -i would write, and write nothing

@@ -35,7 +35,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `toml_edit.blood`, `yaml_edit.blood` | Those changes applied to the text of a file. Pure |
 | `edit.blood` | `-i`: the folder lock, the temporary file, the rename. The only code that writes |
 | `diagnostic.blood`, `preview.blood` | Builtin hints and unified diffs |
-| `parity.blood`, `torture.blood`, `torture_v101.blood`, `torture_v110.blood` | 375 recorded jq cases and the torture suite |
+| `parity.blood`, `torture.blood`, `torture_v101.blood`, `torture_v110.blood` | 379 recorded jq cases and the torture suite |
 
 ## Rules for changes
 

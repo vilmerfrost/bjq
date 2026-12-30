@@ -381,5 +381,9 @@ const PARITY: str = r###"
 {"g":"flags","a":["--raw-output0","-nc","\"ab\\u0000c\""],"o":"","c":5}
 {"g":"regex","a":["-nc","[\"abc\"|match(\"a(?=b)|ab\";\"l\").string, (\"aaaa\"|match(\"(a)\\\\1|aaa\";\"l\").string)]"],"o":"[\"ab\",\"aaa\"]\n","c":0}
 {"g":"regex","a":["-nc","\"ab\"|match(\"(?x)a(?=b)|ab # comment\";\"l\")"],"o":"{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[]}\n","c":0}
+{"g":"regex","a":["-nc","[\"(?ix)a(?=b)|ab # comment\",\"(?xi)a(?=b)|ab # comment\",\"(?mx)a(?=b)|ab # comment\"]|map(. as $re|\"ab\"|match($re;\"l\").string)"],"o":"[\"ab\",\"ab\",\"ab\"]\n","c":0}
+{"g":"regex","a":["-nc","[\"(?x)a(?=b)|(?-x)ab\",\"(?x)a(?=b) # c\\n|(?-x)ab\",\"(?x:a(?=b) # c\\n)|ab\",\"(?:(?x)a(?=b))|ab\"]|map(. as $re|\"ab\"|match($re;\"l\").string)"],"o":"[\"ab\",\"ab\",\"ab\",\"ab\"]\n","c":0}
+{"g":"regex","a":["-nc","[\"(?x)a(?=b)|ab # (?-x)\",\"a(?=b)|[(?x)]|ab\",\"a(?=b)|[[:digit:](?x)]|ab\",\"(?x)a(?=b)|ab\\\\#?(?-x)\",\"(?x)a(?=b)|ab[#]?(?-x)\",\"(?x)a(?=b)|(?-x:ab) # c\"]|map(. as $re|\"ab\"|match($re;\"l\").string)"],"o":"[\"ab\",\"ab\",\"ab\",\"ab\",\"ab\",\"ab\"]\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|match(\"a(?=b)|(?-x)ab\";\"lx\").string"],"o":"\"ab\"\n","c":0}
 {"g":"paths","a":["-nc","[1,2,3][{\"start\":1,\"end\":2,\"extra\":3}]"],"o":"[2]\n","c":0}
 "###

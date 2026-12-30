@@ -11,7 +11,7 @@ bjq --schema log.jsonl                             # inspect types and array len
 bjq --diff before.json after.json                  # compare values by path
 ```
 
-- **It prints what jq prints.** 375 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
+- **It prints what jq prints.** 379 recorded runs of jq 1.8.2 and 1.7 are part of the test suite, exit status included.
 - **It starts in the time of an empty process**, and reads 10,000 lines about three times as fast as jq.
 - **An edit is all or nothing**, and only the lines that have to change do.
 - **Secrets are off limits**, for reading and for writing.
@@ -59,7 +59,9 @@ and streaming forms. Numbers keep their digits until you compute with them.
 - JSON strings and keys require escaped control characters, including in `fromjson`. A slice object needs both `start` and `end`. Extra keys are ignored.
 - Nested values of different types make `contains` and `inside` return false. A top-level type mismatch still raises an error.
 - Regex `m` lets a dot match a newline. Use `l` for the longest match, with the earliest match winning ties.
-  With lookaround or backreferences, longest matching can require several searches. Extended mode (`x` or inline `(?x)`) allows a trailing comment.
+  With lookaround or backreferences, longest matching can require several searches.
+  In extended mode (`x`, `(?x)` or combined flags such as `(?ix)`), `#` starts a comment outside a character class unless escaped.
+  Use `(?-x)` to turn the mode off or `(?x:...)` to enable it for one group.
 - `@base64d` stops at padding. `@tsv` escapes NUL as `\0`. `join` ignores the separator for a single item.
 - As in the host jq, `strftime("%Y")` formats year 99 as `0099` on macOS and `99` on Linux.
 - The first reference to `$ENV` or `env` in a compiled filter requests one environment snapshot for the run.
