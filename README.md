@@ -1,4 +1,4 @@
-# bjq 1.1.0
+# bjq 1.2.0
 
 `jq` for JSON, JSONL, TOML and YAML that also edits files in place and shows their shape in a few tokens. Made for coding
 agents. One binary in pure Blood `0.0.28` for macOS (arm64) and Linux (x86_64).
@@ -79,6 +79,41 @@ and streaming forms. Numbers keep their digits until you compute with them.
 - Nesting ends at 10,000 levels in JSON, 128 in YAML and 64 in TOML.
 - TOML dates become strings.
 
+## Check required fields
+
+```sh
+bloodtools versions --json | bjq --require .hub_version --require .tools
+bjq --require '.jobs[0].name' --require '.["build.id"]' jobs.jsonl
+```
+
+Put `--require` first. Every input value must have all the named paths. Use `.` for the root,
+dot names, JSON-quoted keys or nonnegative array indexes. Paths cannot run filters.
+False, zero, empty strings and empty collections pass. Success is silent. Missing or null
+fields exit 1 and name every failed path and input number on stderr. Empty input fails all paths.
+Use `--toml` or `--yaml` after the path for piped documents.
+
+## Agent recipes
+
+```sh
+bjq --list-recipes --json
+bjq --recipe mcp-servers config.toml
+bloodtools versions --json | bjq --recipe hub-version
+bloodtools doctor --json | bjq --recipe pin-status -s bloodtools-pin.json -
+```
+
+`--list-recipes` gives one description per line. Add `--json` for an array of names and descriptions.
+`--recipe NAME [FILE...]` reads files or stdin and prints one compact JSON result per value.
+Use `-s` to collect multiple inputs into one array. Recipe output escapes terminal controls.
+
+| Recipe | Input and result |
+|---|---|
+| `mcp-servers` | Lists name, command and string arguments from `mcpServers`, `mcp_servers` or `servers`. Omits environment fields. Arguments are visible, so keep secrets out of them. |
+| `timings` | Accepts a seconds map, a `units` or `timings` map, or `modules` rows with `module` and `seconds`. Returns count, total seconds, nearest-rank p95 and all tests slowest first. Empty tables have a null p95. |
+| `blood-receipt` | Shows verdict, ok, status, elapsed_ms, coverage, truncated and error_count. Counts an errors array if needed. Missing fields are null. |
+| `viewport-findings` | Counts bview bugs or findings by viewport and severity. With only grouped bugs, counts groups once per listed viewport. |
+| `hub-version` | Shows hub_version, tool_count and unhealthy tool names from `bloodtools versions --json`. |
+| `pin-status` | Reads a pin, a doctor report or a pair. Compares versions with or without a leading v. A warning means misalignment. With one version and no warning, aligned is null. |
+
 ## Compare two JSON files
 
 `bjq --diff A.json B.json [--json]` compares one JSON value per file. Object key order and whitespace do not matter.
@@ -154,6 +189,10 @@ For a map with many similar entries, `<key>` describes their common shape. `--js
 in `values` and the inferred tree in `schema`. Array nodes have `len` and, for observed elements, `items`.
 Map nodes have `values`. A union uses a list of type names.
 
+`bjq --schema --compact [FILE]` shows at most 20 lines, three levels deep, with array length
+ranges, object key counts and up to five sample keys per object. Use `--max-depth` to show fewer levels.
+Choose `--json` instead of `--compact` for the machine-readable tree.
+
 ### Single-line shorthand
 
 `bjq schema FILE... [--max-depth N] [--json]` folds all values from all files into one shape. Use `-` for standard input.
@@ -174,10 +213,15 @@ in first-seen order and reports any additional count in `omitted_keys`. The opti
 | Exit | Meaning |
 |---|---|
 | 0 | Success, including explicit `halt` or `halt_error(0)` with `-e` |
-| 1, 4 | File comparison returns 1 for differences. With `-e`, 1 means false or null and 4 means no result. A failed torture check returns 1 |
-| 2 | Bad usage, an unreadable file or invalid JSON in a file comparison |
+| 1 | Missing or null required path, a difference, a failed torture check or a last result of false or null with `-e` |
+| 2 | Bad usage, unknown recipe, an unreadable file or invalid JSON in a file comparison |
+| 4 | No result with `-e`, or no input for an unslurped recipe |
 | 3 | The filter does not compile, or the file is off limits: a secret, or a symbolic link with `-i` |
 | 5 | An error while the filter ran, malformed input, or an edit that was refused or failed |
+| 141 | A downstream reader closed the pipe |
+
+With `-e` and recipes, a later success cannot clear an earlier runtime error. Ordinary filters
+report each error on stderr and use the last input's status as jq does. Explicit halt codes still win.
 
 ## Safety
 
@@ -211,7 +255,7 @@ machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it
 
 ## Verify
 
-`blood check && blood lint && blood test` (50 tests), then `./bjq torture-check --all` (47 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (53 tests), then `./bjq torture-check --all` (57 checks). See [AGENTS.md](AGENTS.md).
 The suite skips the bloodtools `jq` shim when looking for a reference jq on `PATH`.
 
 ## Credits

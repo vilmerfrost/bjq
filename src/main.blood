@@ -17,7 +17,11 @@ priv fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
 
 /// A constant label. Nothing from the command line reaches the log.
 priv fn label(c: Command) -> str {
-    match c { .Query => "query", .Edit => "edit", .Schema => "schema", .Compare => "diff", .Torture => "torture", .Help => "help", .Version => "version" }
+    match c {
+        .Query => "query", .Edit => "edit", .Schema => "schema", .Compare => "diff",
+        .Require => "require", .Recipe => "recipe", .Recipes => "list-recipes",
+        .Torture => "torture", .Help => "help", .Version => "version",
+    }
 }
 
 priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } {
@@ -28,6 +32,8 @@ priv fn act(o: Options, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, s
                 .Help => { std.sys.Stdio.write_out(HELP)?; 0 },
                 .Version => { std.sys.Stdio.write_out("bjq-$VERSION\n")?; 0 },
                 .Schema => schema(o)?,
+                .Require => check_required(o),
+                .Recipes => list_recipes(o.json)?,
                 .Compare => compare_files(o)?,
                 .Edit => edit(o)?,
                 _ => query(o)?,
@@ -46,7 +52,7 @@ pub fn main() -> u8 {
         let o = try { parse_args(args)? } catch {
             Usage { why } => {
                 let span = btelemetry.begin("bjq", "query")
-                std.sys.Stdio.eprintln("bjq: error: $why\nUse bjq --help for the flags.")
+                complain(": $why\nUse bjq --help for the flags.")
                 btelemetry.finish_with_bytes(span, 0, 2)
                 return 2
             },

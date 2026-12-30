@@ -1,0 +1,126 @@
+namespace bjq
+
+// Run fixed filters through the query engine and file fence. Never copy a server object.
+const SERVERS: str = r#"
+(.mcpServers // .mcp_servers // .servers) |
+if type != "object" then error("expected an MCP server map") else
+  to_entries | map({
+    name: .key,
+    command: (.value.command | if type == "string" then . else null end),
+    args: (.value.args | if type == "array" then map(select(type == "string")) else [] end)
+  })
+end
+"#
+
+// p95 is the nearest rank, indexed from the slow end of the sorted table.
+const TIMINGS: str = r#"
+(if type == "array" then . else .modules // .timings // .units // . end) |
+(if type == "object" then to_entries | map({name:.key, seconds:.value})
+ else map({name:(.module // .name // .test), seconds:(.seconds // .duration_s // .duration)}) end) |
+map(if (.name|type) == "string" and (.seconds|type) == "number" and .seconds >= 0
+    then . else error("expected test names and nonnegative seconds") end) |
+sort_by(-.seconds) |
+{count:length, total:(map(.seconds)|add // 0), p95:.[(length / 20 | floor)].seconds, slowest:.}
+"#
+
+const RECEIPT: str = r#"
+{verdict, ok, status, elapsed_ms, coverage, truncated,
+ error_count:(.error_count // (if (.errors|type) == "array" then (.errors|length) else null end))}
+"#
+
+// Grouped audits have no per-viewport instance counts. Count each group once per viewport.
+const FINDINGS: str = r#"
+(if type == "array" then .
+ elif (.bugs | length) > 0 then .bugs
+ elif .grouped_bugs != null then [.grouped_bugs[] | .severity as $s | .viewports[] | {viewport:.,severity:$s}]
+ elif .total_bug_instances == 0 then []
+ else .findings // .bugs // error("expected bugs, grouped_bugs or findings") end) |
+group_by([.viewport, .severity]) | map({viewport:.[0].viewport, severity:.[0].severity, count:length})
+"#
+
+const HUB: str = r#"
+if (.tools|type) != "array" then error("expected a tools array") else
+  {hub_version:(.hub_version // .version), tool_count:(.tools|length),
+   unhealthy:[.tools[] | select(.ok != true) | .name]}
+end
+"#
+
+// An empty doctor warning alone does not establish that a pin was loaded.
+const PIN: str = r#"
+(if type == "array" then . else [.] end) |
+(map(select(has("pin_warning") or has("hub_version") or has("installed_version"))) | .[0]) as $d |
+(map(select((has("pin_warning") or has("hub_version") or has("installed_version")) | not)) | .[0]) as $p |
+($p.version // $p.pin_version // $d.pin_version // $d.pinned_version) as $want |
+($d.version // $d.hub_version // $d.installed_version) as $have |
+{pin_version:$want, installed_version:$have, pin_warning:$d.pin_warning,
+ aligned:(if ($d.pin_warning // "") != "" then false
+          elif $want != null and $have != null then (($want|ltrimstr("v")) == ($have|ltrimstr("v")))
+          else null end)}
+"#
+
+const RECIPES: [(str, str, str); 6] = [
+    ("mcp-servers", "List server names, commands and arguments without environment values.", SERVERS),
+    ("timings", "Show count, total, p95 and tests by descending seconds.", TIMINGS),
+    ("blood-receipt", "Show verdict, status, elapsed time, coverage, truncation and errors.", RECEIPT),
+    ("viewport-findings", "Count bview findings by viewport and severity.", FINDINGS),
+    ("hub-version", "Show the hub version, tool count and unhealthy tool names.", HUB),
+    ("pin-status", "Inspect a pin or doctor report, or compare both as an array.", PIN),
+]
+
+@derive(std.Json)
+struct RecipeInfo { name: str, description: str }
+
+fn list_recipes(json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rows: Vec<RecipeInfo> = []
+    let out = ""
+    for (name, description, _) in RECIPES {
+        if json { rows.push(RecipeInfo { name: name.clone(), description: description.clone() }) }
+        else { out.push("$name  $description\n") }
+    }
+    if json { out = "${std.json.encode(rows)}\n" }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn ArgReader.inspect(mut r: ArgReader) -> Options fails { Usage } {
+    let o = Options {}
+    match r.args[0] {
+        "--list-recipes" => o.command = .Recipes,
+        "--recipe" => {
+            o.command = .Recipe
+            o.style = Style { ascii: true, ..COMPACT }
+            if r.at < r.args.len() && (r.args[r.at] == "--help" || r.args[r.at] == "-h") { return Options { command: .Help } }
+            let name = r.take("--recipe", "a name, see --list-recipes")?
+            for (id, _, filter) in RECIPES { if name == id { o.filter = .Some(filter.clone()) } }
+            if o.filter.is_none() { fail Usage { why: "unknown recipe ${flag_name(name)}, see --list-recipes" } }
+        },
+        _ => { o.command = .Require; r.at = 0 },
+    }
+    let flags = true
+    while r.at < r.args.len() {
+        let a = r.args[r.at].clone()
+        r.at += 1
+        if flags && a == "--" { flags = false; continue }
+        if flags && (a == "-h" || a == "--help") { return Options { command: .Help } }
+        if flags && a == "--json" && !o.json {
+            if o.command == Command.Require {
+                if o.syntax != Syntax.Auto { fail Usage { why: "choose one input format for --require" } }
+                o.syntax = .Json
+            }
+            o.json = true
+            continue
+        }
+        if o.command == Command.Recipes { fail Usage { why: "use --list-recipes [--json]" } }
+        if flags && a == "--require" && o.command == Command.Require {
+            if r.at < r.args.len() && (r.args[r.at] == "--help" || r.args[r.at] == "-h") { return Options { command: .Help } }
+            o.required.push(r.take(a, "a path like .name")?)
+        } else if flags && (a == "-s" || a == "--slurp") && o.command == Command.Recipe && !o.slurp {
+            o.slurp = true
+        } else if flags && (a == "--yaml" || a == "--toml") && o.syntax == Syntax.Auto {
+            o.syntax = if a == "--yaml" { .Yaml } else { .Toml }
+        } else if flags && a.starts_with("-") && a != "-" {
+            fail Usage { why: "unexpected flag ${flag_name(a)} for ${r.args[0]}" }
+        } else { o.files.push(a) }
+    }
+    o
+}

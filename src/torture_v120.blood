@@ -1,0 +1,89 @@
+namespace bjq
+
+fn required_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["--require", ".a[0].b", "--require", ".c"]
+    let ok = c.bjq(args, r#"{"a":[{"b":false}],"c":0}"#)?
+    c.expect(ok.code == 0 && ok.out == "" && ok.err == "", "noisy or false rejection")
+    let bad = c.bjq(args, "{\"c\":null}\n{\"a\":[{\"b\":1}],\"c\":[]}\n")?
+    c.expect(bad.code == 1 && bad.out == "" && bad.err.contains(".a[0].b") && bad.err.contains(".c"), "missed missing or null path")
+    c.refuses(1, ".c", args)?
+    c.refuses(2, "--require", ["--require", ".a | halt"])?
+    c.refuses(3, "off limits", ["--require", ".x", ".env"])?
+    c.gives(["--require", ".a", "--yaml"], "a: false\n---\na: 0\n", "")?
+    c.gives(["--require", ".a[0].b", "--toml"], "[[a]]\nb = false\n", "")?
+    let broken = c.bjq(args, "{}\n{")?
+    c.expect(broken.code == 5 && broken.err.contains("line 2"), "missing paths hid broken JSON")
+}
+
+fn compact_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["--schema", "--compact"]
+    let data = "{"
+    for i in 0..80u64 {
+        if i > 0 { data.push(",") }
+        data.push("\"k$i\":[{\"a\":1,\"b\":2,\"c\":3,\"d\":{\"e\":4}}]")
+    }
+    data.push("}")
+    let out = c.bjq(args, data)?
+    c.expect(out.code == 0 && out.out.lines().len() == 20 && out.out.contains("keys=80") && out.out.contains("k0: array[1..1]") && out.out.contains("more fields") && !out.out.contains("e: number"), "compact outline lost limits or samples")
+    c.gives(["--schema", "--compact", "--max-depth", "0"], data, "object (keys=80) ...\n")?
+    c.gives(["--schema", "--compact", "--yaml"], "a: [1,2]\n", "object (keys=1)\n  a: array[2..2]\n    []: number\n")?
+    c.refuses(2, "--compact", ["--schema", "--compact", "--json"])?
+}
+
+fn recipe_list_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let plain = c.bjq(["--list-recipes"], "")?
+    let json = c.bjq(["--list-recipes", "--json"], "")?
+    c.expect(plain.code == 0 && plain.out.lines().len() == 6 && json.code == 0, "missing recipe list")
+    c.gives(["-c", "[.[] | select(.description|length > 0)] | length"], json.out, "6\n")?
+    for (name, _, _) in RECIPE_CASES { c.expect(plain.out.contains(name) && json.out.contains(name), "missing $name") }
+    c.refuses(2, "unknown recipe", ["--recipe", "missing"])?
+    c.refuses(2, "--recipe", ["--recipe"])?
+    c.refuses(2, "--bad", ["--recipe", "timings", "--bad"])?
+    c.refuses(3, "off limits", ["--recipe", "mcp-servers", ".env"])?
+}
+
+const RECIPE_CASES: [(str, str, str); 6] = [
+    ("mcp-servers", r#"{"mcpServers":{"dev":{"command":"run","args":["--safe"],"env":{"KEY":"SECRET"}}}}"#,
+     r#"[{"name":"dev","command":"run","args":["--safe"]}]"#),
+    ("timings", r#"{"timings":{"fast":1,"slow":9}}"#,
+     r#"{"count":2,"total":10,"p95":9,"slowest":[{"name":"slow","seconds":9},{"name":"fast","seconds":1}]}"#),
+    ("blood-receipt", r#"{"verdict":"FAIL","ok":false,"status":"error","elapsed_ms":3,"coverage":0.75,"truncated":false,"errors":["one"]}"#,
+     r#"{"verdict":"FAIL","ok":false,"status":"error","elapsed_ms":3,"coverage":0.75,"truncated":false,"error_count":1}"#),
+    ("viewport-findings", r#"{"bugs":[{"viewport":"phone","severity":"warn"},{"viewport":"phone","severity":"warn"},{"viewport":"desktop","severity":"error"}]}"#,
+     r#"[{"viewport":"desktop","severity":"error","count":1},{"viewport":"phone","severity":"warn","count":2}]"#),
+    ("hub-version", r#"{"hub_version":"1","tools":[{"name":"a","ok":false},{"name":"b","ok":true}]}"#,
+     r#"{"hub_version":"1","tool_count":2,"unhealthy":["a"]}"#),
+    ("pin-status", r#"[{"version":"v1"},{"version":"1","pin_warning":""}]"#,
+     r#"{"pin_version":"v1","installed_version":"1","pin_warning":"","aligned":true}"#),
+]
+
+fn recipe_case(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (name, input, want) = RECIPE_CASES[i]
+    let r = c.bjq(["--recipe", name.clone()], input)?
+    c.expect(r.code == 0 && r.out == "$want\n" && r.err == "", "$name gave ${r.code} ${r.out}${r.err}")
+    if name == "mcp-servers" {
+        c.gives(["--recipe", name.clone(), "--toml"], "[mcp_servers.test]\ncommand = 'tool'\n[mcp_servers.test.env]\nKEY = 'SECRET'\n", "[{\"name\":\"test\",\"command\":\"tool\",\"args\":[]}]\n")?
+    } else if name == "timings" {
+        let table = c.bjq(["-nc", "{modules:[range(1;21) | {module:tostring,seconds:.}]}"], "")?
+        let result = c.bjq(["--recipe", name.clone()], table.out)?
+        c.gives(["-c", "[.count,.total,.p95,.slowest[0].seconds]"], result.out, "[20,210,19,20]\n")?
+    } else if name == "viewport-findings" {
+        c.gives(["--recipe", name.clone()], r#"{"grouped_bugs":[{"viewports":["xs"],"severity":"high","count":3}]}"#, "[{\"viewport\":\"xs\",\"severity\":\"high\",\"count\":1}]\n")?
+    } else if name == "pin-status" {
+        let result = c.bjq(["--recipe", name.clone(), "-s"], "{\"version\":\"v1\"}\n{\"version\":\"2\",\"pin_warning\":\"\"}")?
+        c.gives(["-c", ".aligned"], result.out, "false\n")?
+    }
+}
+
+fn pipe_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let failed = c.bjq(["-e", ".x"], "1\n{\"x\":true}\n")?
+    c.expect(failed.code == 5 && failed.out == "true\n" && failed.err.contains("Cannot index"), "later success hid an error")
+    let mixed = c.bjq(["--recipe", "hub-version"], "{}\n{\"tools\":[]}\n")?
+    c.expect(mixed.code == 5 && mixed.err.contains("tools array"), "recipe hid a runtime error")
+    let broken = c.bjq(["--recipe", "blood-receipt"], "{}\n{")?
+    c.expect(broken.code == 5 && broken.err.contains("line 2"), "recipe hid parse error")
+    let escape = c.bjq(["--recipe", "\u{1b}[31m"], "")?
+    c.expect(escape.code == 2 && !escape.err.contains("\u{1b}"), "terminal escape in error")
+    let safe = c.bjq(["--recipe", "blood-receipt"], r#"{"status":"\u001b[31m"}"#)?
+    c.expect(safe.code == 0 && safe.out.contains("\\u001b") && !safe.out.contains("\u{1b}"), "terminal escape in receipt")
+}

@@ -1,5 +1,39 @@
 namespace bjq
 
+test "inspect: required paths are static and survive input resets" {
+    let h = Heap.new()
+    for bad in ["", "a", "..", ".a.", ".a[]", ".a[-1]", ".[4294967296]", ".a | input", ".a[0]b", ".a[", ".a[1"] {
+        assert required_path(bad, mut h).is_none()
+    }
+    let path = required_path(r#".a[0]["x.y"]"#, mut h) ?? []
+    assert path.len() == 3
+    h.freeze()
+    for x in ["0", "false", "[]", "{}", "\"\"", "null"] {
+        h.reset()
+        let v = h.comparison_value("{\"a\":[{\"x.y\":$x}]}")?
+        assert present(v, path, mut h) == (x != "null")
+    }
+}
+
+test "inspect: built-in filters match the advertised names and results" {
+    for (name, data, want) in RECIPE_CASES {
+        let o = parse_args(["--recipe", name.clone()])?
+        assert o.command == Command.Recipe && results(o.filter ?? "", data)? == want
+    }
+    assert results(TIMINGS, "{}")? == r#"{"count":0,"total":0,"p95":null,"slowest":[]}"#
+    assert results(FINDINGS, r#"{"total_bug_instances":0}"#)? == "[]"
+    assert results(PIN, r#"{"version":"1","pin_warning":"mismatch"}"#)?.contains("\"aligned\":false")
+    assert results(PIN, r#"{"version":"1","pin_warning":""}"#)?.contains("\"aligned\":null")
+}
+
+test "inspect: agent modes refuse edits and unexpected options" {
+    for args in ["--recipe timings -i", "--recipe timings --recipe hub-version", "--list-recipes file", "--require .x --yaml --toml", "--require .x -f bad", "--schema --compact --compact"] {
+        assert !refusal(args.split(" ")).is_empty()
+    }
+    let o = parse_args(["--require", ".a", "--require", ".b", "--", "-data"])?
+    assert o.command == Command.Require && o.required.len() == 2 && o.files[0] == "-data"
+}
+
 test "inspect: extension flags leave filters and previews alone" {
     let o = parse_args(["--schema", "--json"])?
     assert o.command == Command.Schema && o.json && o.outline && o.files[0] == "-"

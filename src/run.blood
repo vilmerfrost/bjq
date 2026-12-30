@@ -133,7 +133,7 @@ pub fn prepare(o: Options, mut h: Heap) -> Program needs { std.sys.Fs, std.sys.S
 
 linear struct Runner {
     m: Machine, s: Source, p: Printer,
-    /// The status of the last input, as in jq: an error in an earlier input does not fail the run.
+    /// Plain jq queries report the status of the last input.
     code: u8 = 0,
     /// A file that could not be opened.
     missing: bool = false,
@@ -146,7 +146,11 @@ linear struct Runner {
     values: u64 = 0, failed: bool = false,
 }
 
-fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bjq: error$text") }
+fn terminal_text(text: str) -> str {
+    text.replace("\u{1b}", "\\u001b").replace("\u{9b}", "\\u009b").replace("\u{9d}", "\\u009d")
+}
+
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bjq: error${terminal_text(text)}") }
 
 fn Runner.place(mut r: Runner) -> str {
     if r.s.next_file == 0 { return "<unknown>" }
@@ -177,6 +181,7 @@ fn Runner.serve(mut r: Runner, what: Need, v: Val, mut h: Heap) -> Event needs {
                 BadInput { why, fenced, .. } => {
                     // No `try` may hide that a secret was asked for.
                     if fenced { r.p.flush()?; complain(": $why"); r.failed = true; return .Done }
+                    r.code = 5
                     let e = h.str(why)
                     return r.m.refuse(e, mut h)
                 },
@@ -289,11 +294,13 @@ pub fn query(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,
     }
     let failed: Option<std.sys.IoError> = .None
     try { r.go(o, mut h)? } catch { e => failed = .Some(move e) }
-    let Runner { s, code, missing, halted, last, .. } = move r
+    let Runner { s, code, missing, halted, last, values, failed: runtime_error, .. } = move r
     Source.close(move s)
     if move failed is .Some(e) { fail move e }
     if halted || code != 0 { return code }
     if missing { return 2 }
+    if runtime_error && (o.status || o.command == Command.Recipe) { return 5 }
+    if o.command == Command.Recipe && values == 0 { complain(": recipe needs an input value"); return 4 }
     if !o.status { return 0 }
     match last { .None => 4, .Some(good) => if good { 0 } else { 1 } }
 }

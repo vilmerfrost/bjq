@@ -1,0 +1,95 @@
+namespace bjq
+
+// A path is data. Never run a filter, read another input or expand the environment.
+@derive(Copy)
+enum RequiredStep { Key { key: Val }, Index { index: u32 } }
+
+fn required_path(path: str, mut h: Heap) -> Option<Vec<RequiredStep>> {
+    let steps: Vec<RequiredStep> = []
+    let b = std.bytes.of_str(path)
+    if !path.starts_with(".") { return .None }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '.' {
+            i += 1
+            if i == b.len() { if i == 1 { break }; return .None }
+            if i == 1 && b[i] == '[' { continue }
+            if b[i] == '"' {
+                let key = h.read_json(b, mut i, true) ?? return .None
+                steps.push(.Key { key })
+            } else {
+                if !is_word_start(b[i]) { return .None }
+                let start = i
+                while i < b.len() && (is_word(b[i]) || b[i] == '-') { i += 1 }
+                steps.push(.Key { key: h.str(b.view_of()[start..i]) })
+            }
+        } else if b[i] == '[' {
+            i += 1
+            if i < b.len() && b[i] == '"' {
+                let key = h.read_json(b, mut i, true) ?? return .None
+                steps.push(.Key { key })
+            } else {
+                let start = i
+                while i < b.len() && is_digit(b[i]) { i += 1 }
+                if start == i { return .None }
+                let n = path[start..i].parse_u64() ?? return .None
+                if n > 4294967295 { return .None }
+                steps.push(.Index { index: n.to_u32() })
+            }
+            if i >= b.len() || b[i] != ']' { return .None }
+            i += 1
+        } else { return .None }
+    }
+    .Some(steps)
+}
+
+fn present(root: Val, steps: Vec<RequiredStep>, mut h: Heap) -> bool {
+    let v = root
+    for step in steps {
+        v = match step {
+            .Key { key } => h.get(v, key) ?? return false,
+            .Index { index } => h.at(v, index),
+        }
+    }
+    if v is .Null { false } else { true }
+}
+
+fn check_required(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let h = Heap.new()
+    let paths: Vec<Vec<RequiredStep>> = []
+    for path in o.required {
+        let .Some(steps) = required_path(path, mut h) else {
+            complain(": invalid --require path, use .name or .items[0].name")
+            return 2
+        }
+        paths.push(steps)
+    }
+    h.freeze()
+    let s = Source.new(o.files, o.syntax)
+    let count: u64 = 0
+    let code: u8 = 0
+    try {
+        loop {
+            if h.waiting.is_empty() { h.reset() }
+            let .Some(v) = s.read(mut h)? else { break }
+            count += 1
+            for i in 0..paths.len() {
+                if !present(v, paths[i], mut h) {
+                    complain(": value $count missing or null: ${o.required[i]}")
+                    code = 1
+                }
+            }
+        }
+        if count == 0 {
+            for path in o.required { complain(": no input, missing $path") }
+            code = 1
+        }
+    } catch {
+        BadInput { why, fenced, fatal } => {
+            complain(": $why")
+            code = if fenced { 3 } else if fatal { 5 } else { 2 }
+        },
+    }
+    Source.close(move s)
+    code
+}

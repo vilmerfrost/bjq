@@ -16,7 +16,7 @@ struct Shape {
     is_map: bool = false,
 }
 
-struct Shapes { all: Vec<Shape> = [], outline: bool = false }
+struct Shapes { all: Vec<Shape> = [], outline: bool = false, compact: bool = false }
 
 fn Shapes.new_one(mut s: Shapes) -> u32 { s.all.push(Shape {}); (s.all.len() - 1).to_u32() }
 
@@ -44,7 +44,9 @@ fn Shapes.see_length(mut s: Shapes, i: u64, low: u32, high: u32, arrays: u64) {
     s.all[i].arrays += arrays
 }
 
-fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) {
+fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) { s.observe(at, v, mut h, 0) }
+
+fn Shapes.observe(mut s: Shapes, at: u32, v: Val, mut h: Heap, depth: u32) {
     let i = at.to_u64()
     match v {
         .Null => s.all[i].nulls = true,
@@ -57,7 +59,8 @@ fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) {
             s.see_length(i, n, n, 1)
             if n > 0 && s.all[i].item == NONE { let item = s.new_one(); s.all[i].item = item }
             let item = s.all[i].item
-            for k in 0..n { let x = h.at(v, k); s.see(item, x, mut h) }
+            if s.compact && depth >= 3 { return }
+            for k in 0..n { let x = h.at(v, k); s.observe(item, x, mut h, depth + 1) }
         },
         .Obj { .. } => {
             s.all[i].objects += 1
@@ -66,7 +69,7 @@ fn Shapes.see(mut s: Shapes, at: u32, v: Val, mut h: Heap) {
                 let (f, known) = s.field(at, h.text(key), k.to_u64())
                 if known { s.all[i].fields[f].seen += 1 }
                 let of = s.all[i].fields[f].of
-                s.see(of, x, mut h)
+                if !s.compact || depth < 3 { s.observe(of, x, mut h, depth + 1) }
             }
         },
     }
@@ -258,7 +261,8 @@ fn Shape.types(v: Shape) -> Vec<str> {
 
 /// Indent one line per field or element type. Reserve the last line for overflow.
 fn Shapes.describe(s: Shapes, at: u32, depth: u32, most: u32, mut lines: Vec<str>, label: str) {
-    if lines.len() >= 29 { lines.push("... (more fields, use --json)"); return }
+    let limit: u64 = if s.compact { 20 } else { 30 }
+    if lines.len() >= limit - 1 { lines.push("... (more fields, use --json)"); return }
     let v = s.all[at.to_u64()]
     let line = ""
     for _ in 0..depth { line.push("  ") }
@@ -269,13 +273,20 @@ fn Shapes.describe(s: Shapes, at: u32, depth: u32, most: u32, mut lines: Vec<str
         line.push(names[i])
         if names[i] == "array" { line.push("[${v.shortest}..${v.longest}]") }
         if names[i] == "object" && v.is_map { line.push(" (keys=${v.fields[0].seen})") }
+        if names[i] == "object" && s.compact {
+            line.push(" (keys=${v.fields.len()}")
+            if v.fields.len() > 5 && depth < most { line.push(", showing 5") }
+            line.push(")")
+        }
     }
     if depth >= most && (v.item != NONE || !v.fields.is_empty()) { line.push(" ...") }
     lines.push(line)
     if depth >= most { return }
     if v.item != NONE { s.describe(v.item, depth + 1, most, mut lines, "[]: ") }
+    let shown: u64 = 0
     for f in v.fields {
-        if lines.len() >= 30 { break }
+        if lines.len() >= limit || (s.compact && shown == 5) { break }
+        shown += 1
         let name = ""
         if v.is_map { name.push("<key>") } else { push_name(mut name, f.name) }
         name.push(if !v.is_map && f.seen < v.objects { "?: " } else { ": " })
@@ -336,7 +347,7 @@ fn Shapes.to_json(s: Shapes, at: u32, depth: u32, most: u32, mut h: Heap) -> Val
 /// `bjq schema FILE...`. Returns the exit status.
 pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let h = Heap.new()
-    let shapes = Shapes { outline: o.outline }
+    let shapes = Shapes { outline: o.outline, compact: o.compact }
     let root = shapes.new_one()
     let count: u64 = 0
     let s = Source.new(o.files, o.syntax)
@@ -351,7 +362,8 @@ pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
     } catch { BadInput { why, fenced, fatal } => bad = .Some(BadInput { why, fenced, fatal }) }
     Source.close(move s)
     if bad is .Some(b) { complain(": ${b.why}"); return if b.fenced { 3 } else if b.fatal { 5 } else { 2 } }
-    shapes.find_maps(root)
+    // Keep the actual names of sampled keys even when all values have the same type.
+    if !o.compact { shapes.find_maps(root) }
     h.waiting.clear()
     h.reset()
     let out: Vec<u8> = []
@@ -361,8 +373,9 @@ pub fn schema(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
         h.write_json(h.object_of([kn, .Num { x: count.to_f64() }, ks, tree]), COMPACT, mut out)
     } else if count == 0 { out.push_bytes("(no values)") } else if o.outline {
         let lines: Vec<str> = []
-        shapes.describe(root, 0, o.max_depth, mut lines, if count > 1 { "$count values: " } else { "" })
-        out.push_bytes(std.text.join(lines, "\n"))
+        let depth = if o.compact { std.num.min(o.max_depth, 3) } else { o.max_depth }
+        shapes.describe(root, 0, depth, mut lines, if count > 1 { "$count values: " } else { "" })
+        out.push_bytes(terminal_text(std.text.join(lines, "\n")))
     } else {
         out.push_bytes(shapes.text(root, o.max_depth, if count > 1 { " (values=$count)" } else { "" }))
     }

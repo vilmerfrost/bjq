@@ -1,4 +1,4 @@
-# AGENTS.md: `bjq` v1.1.0
+# AGENTS.md: `bjq` v1.2.0
 
 ## Rule #1: run `blood guide` first
 
@@ -9,6 +9,10 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 
 - `bjq schema FILE...` combines files and `-` in order. JSON output reports `omitted_keys` beyond 32 fields per object.
 - `bjq --schema [FILE] [--json]` uses the same one-pass inference with full JSON type names. It defaults to stdin. Keep the 30-line outline and the original shorthand separate.
+- `bjq --schema --compact` samples five keys per object, with array lengths, at most three levels and 20 lines. Keep actual sample names even for maps.
+- `bjq --require .a --require '.b[0]'` checks every value. Never compile paths as filters. Missing or null paths all appear on stderr and exit 1. Success is silent.
+- `bjq --list-recipes [--json]` lists the same registry used by `bjq --recipe NAME [FILE...]`. Keep MCP environment values out of the result. A pin without an installed version has unknown alignment.
+- Preserve earlier runtime errors with `-e` and recipes. Plain filters follow jq's last-input status. Escape terminal controls in diagnostics and keep explicit raw output unchanged.
 - `bjq --diff A B [--json]` compares one JSON value per file. Compare arrays by index and object members by key. Exit 0 for equal, 1 for different, 2 for invalid JSON or usage and 3 for a fenced file. Use `--diff -- A B` for literal names.
 - `bjq -r '.a.b' FILE` works on JSON, JSONL, TOML and YAML alike. The ending of the name decides; `--toml`, `--yaml` and `--json` overrule it.
 - `bjq -i '.a.b = 1' FILE` changes the file. Add `--dry-run` to see the result or `--diff` for two lines of context. Both prevent writes. TOML and YAML keep their comments.
@@ -22,6 +26,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 |---|---|
 | `main.blood` | The only `provide { std.sys.Host }` outside tests; dispatch and telemetry |
 | `cli.blood` | Flags, help, version |
+| `require.blood`, `recipes.blood` | Static path checks, inspection arguments and the six built-in filters |
 | `run.blood` | A query from arguments to output, messages, exit status |
 | `source.blood`, `document.blood` | Inputs, one value at a time; TOML and YAML to values |
 | `access.blood` | The fence; opening files |
@@ -35,7 +40,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `toml_edit.blood`, `yaml_edit.blood` | Those changes applied to the text of a file. Pure |
 | `edit.blood` | `-i`: the folder lock, the temporary file, the rename. The only code that writes |
 | `diagnostic.blood`, `preview.blood` | Builtin hints and unified diffs |
-| `parity.blood`, `torture.blood`, `torture_v101.blood`, `torture_v110.blood` | 388 recorded jq cases and the torture suite |
+| `parity.blood`, `torture.blood`, `torture_v*.blood` | 388 recorded jq cases and the torture suite, including agent commands in `torture_v120.blood` |
 
 ## Rules for changes
 
@@ -55,7 +60,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - An error never quotes a fenced file. Every way to open a file goes through `access.blood`. Refuse Git hooks and multiple
   hard links. Hold the folder lock from before reading the edit target until after the rename.
 - Telemetry labels are constants, never a word from outside.
-- Use Blood `0.0.28` with `bsafe` and `btelemetry` `0.2.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
+- Use Blood `0.0.28` with `bsafe` and `btelemetry` `0.3.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
 - Keep strict numeric tokens and exact decimal comparison local to file comparison. Query filters retain jq grammar. Preserve `-i --diff` and `--dry-run --diff` as unified previews.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md and the help text change with the behavior, in the same commit.
@@ -63,11 +68,12 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                        # 0 findings, 50/50
-blood build --release -o ./bjq && ./bjq torture-check --all    # 47/47
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test  # 0 findings, 53/53
+blood build --release -o ./bjq && ./bjq torture-check --all       # 57/57
 # Linux release build for the 4096 KiB streaming check
 blood build --release --opt s --lto full -o ./bjq && ./bjq torture-check --all
 bsynth scan --repo . --json                                    # 0 hazards
+blint check --repo . --pack blood                              # 0 findings
 ```
 
 The suite compares the record with jq on `PATH` when available. It skips the bloodtools jq shim. Linux needs `clang` and `lld`.

@@ -2,10 +2,10 @@ namespace bjq
 
 // The command line. An unknown flag is named, never ignored.
 
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.2.0"
 
 @derive(Copy, Eq)
-pub enum Command { Query, Edit, Schema, Compare, Torture, Help, Version }
+pub enum Command { Query, Edit, Schema, Compare, Require, Recipe, Recipes, Torture, Help, Version }
 
 pub struct Usage { why: str }
 
@@ -22,6 +22,7 @@ pub struct Options {
     unbuffered: bool = false, raw_input: bool = false,
     in_place: bool = false, dry_run: bool = false, diff: bool = false,
     json: bool = false, all: bool = false, outline: bool = false,
+    compact: bool = false, required: Vec<str> = [],
     style: Style = Style {}, style_set: bool = false, syntax: Syntax = .Auto,
     named: Vec<Named> = [], positional: Vec<Named> = [],
     max_depth: u32 = 6,
@@ -68,6 +69,7 @@ fn ArgReader.long(mut r: ArgReader, flag: str) fails { Usage } {
         }
         fail Usage { why: "unknown flag $name" }
     }
+    if r.o.outline && flag == "--compact" && !r.o.compact { r.o.compact = true; return }
     if r.o.command == Command.Schema && flag != "--max-depth" && flag != "--json" && flag != "--toml" && flag != "--yaml" && flag != "--help" {
         fail Usage { why: "unknown flag $flag for bjq schema" }
     }
@@ -159,6 +161,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Usage } {
         match args[0] {
             "schema" => r.o.command = .Schema,
             "--schema" => { r.o.command = .Schema; r.o.outline = true },
+            "--require" | "--recipe" | "--list-recipes" => return r.inspect()?,
             "--diff" if !preview_args(args) => return compare_args(args)?,
             "torture-check" => return parse_torture(args)?,
             "help" => { r.o.command = .Help; return r.o },
@@ -201,6 +204,7 @@ fn ArgReader.settle(mut r: ArgReader) fails { Usage } {
     if r.o.command != Command.Schema && r.o.filter_file.is_none() && r.plain.len() > 0 { r.o.filter = .Some(r.plain[0].clone()); from = 1 }
     for i in from..r.plain.len() { r.o.files.push(r.plain[i].clone()) }
     if r.o.command == Command.Schema {
+        if r.o.compact && r.o.json { fail Usage { why: "choose --schema --compact or --schema --json" } }
         if r.o.outline && r.o.files.is_empty() { r.o.files.push("-") }
         if r.o.files.is_empty() { fail Usage { why: "schema needs one file or more, or - for standard input" } }
     }
@@ -217,9 +221,13 @@ fn ArgReader.settle(mut r: ArgReader) fails { Usage } {
     }
 }
 
-pub const HELP: str = "bjq 1.1.0 - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
+pub const HELP: str = "bjq 1.2.0 - query, summarize and edit JSON, JSONL, TOML and YAML with jq filters
 
   bjq [FLAGS] FILTER [FILE...]       query files or standard input
+  bjq --require .a --require .b[0]   check each input, silent on success (files or stdin)
+  bjq --schema --compact [FILE]      sample keys and lengths, up to 20 lines, depth 3
+  bjq --recipe NAME [FILE...]        one compact JSON summary per input
+  bjq --list-recipes [--json]        show recipe names and descriptions
   bjq -i FILTER FILE...              edit files in place, all or nothing for each file
   bjq --schema [FILE] [--json]       infer types and array lengths (default stdin)
                                      --max-depth N limits nesting (default 6)
@@ -266,7 +274,7 @@ Editing
   Edits also refuse symbolic links and require a folder lock before reading.
   -h, --help    -V, --version
 
-Exit status: 0 done. With -e: 1 when the last result is false or null, 4 without a result. Explicit halt status wins.
+Exit status: 0 done. 1 missing or null --require path. With -e: 1 false or null, 4 no result. Explicit halt status wins.
 2 bad usage, or a file that cannot be read. 3 bad filter, or a file that is off limits. 5 an error in the filter,
-malformed input, or a failed write.
+malformed input, or a failed write. 141 closed pipe.
 "
