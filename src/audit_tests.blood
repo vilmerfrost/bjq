@@ -91,6 +91,9 @@ test "longest PCRE matches keep quoted flags, brackets, groups and comments lite
     assert results(r#""ab"|match("a(?=b)|\\Qab";"l").string"#, "null")? == "\"ab\""
     assert results(r#""ab # lit"|match("(?x)a(?=b)|\\Qab # lit";"l").string"#, "null")? == "\"ab # lit\""
     assert results(r#""a\\b"|match("a(?=\\\\)|\\Qa\\\\E(?x)b # comment";"l").string"#, "null")? == "\"a\\\\b\""
+    assert results(r#""a]b"|match("(?x)a(?=])|a[\\Q](?-x)\\E]b # comment";"l").string"#, "null")? == "\"a]b\""
+    assert results(r#""a]b # literal"|match("a(?=])|a[\\Q](?x)\\E]b # literal";"l").string"#, "null")? == "\"a]b # literal\""
+    assert results(r#""acb"|match("(?x)a(?=c)|a[^\\Q](?-x)\\E]b # comment";"l").string"#, "null")? == "\"acb\""
 }
 
 test "base64 padding, TSV NUL, host year formatting and singleton joins" {

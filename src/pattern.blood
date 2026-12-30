@@ -45,7 +45,12 @@ fn after_regex_class(source: str, start: u64) -> u64 {
         let c = source.byte(i)
         i += 1
         if c == ']' { break }
-        if c == '\\' { i += 1 }
+        if c == '\\' {
+            if i < source.len() && source.byte(i) == 'Q' {
+                let end = source.find_from("\\E", i + 1) ?? return source.len()
+                i = end + 2
+            } else { i += 1 }
+        }
         if c == '[' && i < source.len() && source.byte(i) == ':' {
             let j = i + 1
             if j < source.len() && source.byte(j) == '^' { j += 1 }

@@ -61,7 +61,8 @@ and streaming forms. Numbers keep their digits until you compute with them.
 - Regex `m` lets a dot match a newline. Use `l` for the longest match, with the earliest match winning ties.
   With lookaround or backreferences, longest matching can require several searches.
   In extended mode (`x`, `(?x)` or combined flags such as `(?ix)`), an unescaped `#` starts a comment outside character classes and quoted text.
-  Outside a character class, `\Q` makes flags, brackets, spaces and `#` literal until the first `\E` or the end of the pattern.
+  `\Q` makes flags, brackets, spaces and `#` literal until the first `\E` or the end of the pattern.
+  In a character class, even a quoted `]` is a member. End the quote with `\E` before closing the class.
   Use `(?-x)` to turn the mode off or `(?x:...)` to enable it for one group.
 - `@base64d` stops at padding. `@tsv` escapes NUL as `\0`. `join` ignores the separator for a single item.
 - As in the host jq, `strftime("%Y")` formats year 99 as `0099` on macOS and `99` on Linux.
