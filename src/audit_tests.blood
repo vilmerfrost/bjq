@@ -94,6 +94,11 @@ test "longest PCRE matches keep quoted flags, brackets, groups and comments lite
     assert results(r#""a]b"|match("(?x)a(?=])|a[\\Q](?-x)\\E]b # comment";"l").string"#, "null")? == "\"a]b\""
     assert results(r#""a]b # literal"|match("a(?=])|a[\\Q](?x)\\E]b # literal";"l").string"#, "null")? == "\"a]b # literal\""
     assert results(r#""acb"|match("(?x)a(?=c)|a[^\\Q](?-x)\\E]b # comment";"l").string"#, "null")? == "\"acb\""
+    assert results(r#""a]b"|match("a(?=])|a[\\Q\\E](?x)]b";"l").string"#, "null")? == "\"a]b\""
+    assert results(r#""a]b"|match("(?x)a(?=])|a[\\Q\\E](?-x)]b # comment";"l").string"#, "null")? == "\"a]b\""
+    assert results(r#""a0b"|match("(?x)a(?=0)|a[^\\Q\\E](?-x)]b # comment";"l").string"#, "null")? == "\"a0b\""
+    assert results(r#""a]b"|match("(?x)a(?=])|a[\\Q\\E\\Q\\E](?-x)]b # comment";"l").string"#, "null")? == "\"a]b\""
+    assert results(r#""a]b"|match("a(?=])|a[\\E](?x)]b";"l").string"#, "null")? == "\"a]b\""
 }
 
 test "base64 padding, TSV NUL, host year formatting and singleton joins" {

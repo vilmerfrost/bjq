@@ -393,5 +393,6 @@ const PARITY: str = r###"
 {"g":"regex","a":["-nc","\"ab\"|match(\"a(?=b)|\\\\Qab\";\"l\").string"],"o":"\"ab\"\n","c":0}
 {"g":"regex","a":["-nc","\"ab # lit\"|match(\"(?x)a(?=b)|\\\\Qab # lit\";\"l\").string"],"o":"\"ab # lit\"\n","c":0}
 {"g":"regex","a":["-nc","\"a\\\\b\"|match(\"a(?=\\\\\\\\)|\\\\Qa\\\\\\\\E(?x)b # comment\";\"l\").string"],"o":"\"a\\\\b\"\n","c":0}
+{"g":"regex","a":["-nc","\"ab\"|match(\"(?x)a(?=b)|ab|[\\\\Q\\\\E](?-x)] # comment\";\"l\").string"],"o":"\"ab\"\n","c":0}
 {"g":"paths","a":["-nc","[1,2,3][{\"start\":1,\"end\":2,\"extra\":3}]"],"o":"[2]\n","c":0}
 "###
