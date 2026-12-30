@@ -10,7 +10,7 @@
    Keep `--require` silent on success and name all missing or null paths on stderr. Preserve earlier failures with `-e` and `--recipe`.
    Keep `--list-recipes` and its JSON form in sync with all six recipes. Never expose MCP environment values.
 4. **Doubt is a refusal.** An edit that does not read back as the wanted value is not written.
-5. Blood `0.0.28` with `bsafe` and `btelemetry` pinned at `0.3.0`. Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`53/53`),
+5. Blood `0.0.28` with `bsafe` and `btelemetry` pinned at `0.3.0`. Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`54/54`),
    a release build (`--opt s --lto full` on Linux), `./bjq torture-check --all` (`57/57`), then
    `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. No findings. On macOS and on Linux.
 6. [README.md](README.md) and the help text change with the behavior, in the same commit.

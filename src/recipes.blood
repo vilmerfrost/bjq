@@ -24,8 +24,61 @@ sort_by(-.seconds) |
 "#
 
 const RECEIPT: str = r#"
-{verdict, ok, status, elapsed_ms, coverage, truncated,
- error_count:(.error_count // (if (.errors|type) == "array" then (.errors|length) else null end))}
+if type != "object" then error("expected a receipt object") else
+  (if (.error_count | type) == "number" then .error_count
+   elif (.errors | type) == "array" then (.errors | length)
+   elif (.errors | type) == "number" then .errors
+   elif (.total_hazards | type) == "number" then .total_hazards
+   elif (.active_total | type) == "number" then .active_total
+   elif (.counts | type) == "object" and
+        ((.counts.new | type) == "number" or (.counts.pre_existing | type) == "number" or (.counts.unchanged | type) == "number") then
+     ((if (.counts.new | type) == "number" then .counts.new else 0 end) +
+      (if (.counts.pre_existing | type) == "number" then .counts.pre_existing else 0 end) +
+      (if (.counts.unchanged | type) == "number" then .counts.unchanged else 0 end))
+   elif (.findings | type) == "array" then (.findings | length)
+   elif (.tests_failed | type) == "number" or (.tests_errors | type) == "number" then
+     ((if (.tests_failed | type) == "number" then .tests_failed else 0 end) +
+      (if (.tests_errors | type) == "number" then .tests_errors else 0 end))
+   elif (.tests | type) == "object" and
+        ((.tests.fail | type) == "number" or (.tests.error | type) == "number" or
+         (.tests.failed | type) == "number" or (.tests.errors | type) == "number" or
+         (.tests.pass | type) == "number" or (.tests.passed | type) == "number") then
+     ((if (.tests.fail | type) == "number" then .tests.fail
+       elif (.tests.failed | type) == "number" then .tests.failed else 0 end) +
+      (if (.tests.error | type) == "number" then .tests.error
+       elif (.tests.errors | type) == "number" then .tests.errors else 0 end))
+   elif (.failed | type) == "number" then
+     (.failed + (if (.refused | type) == "number" then .refused else 0 end))
+   elif (.failed | type) == "array" then
+     ((.failed | length) + (if (.refused | type) == "number" then .refused else 0 end))
+   elif (.passed | type) == "number" and (.total | type) == "number" then
+     (if .total >= .passed then (.total - .passed) else 0 end)
+   elif (.passed | type) == "number" and (.executed | type) == "number" then
+     (if .executed >= .passed then (.executed - .passed) else 0 end)
+   elif .all_passed == true then 0
+   else null end) as $err |
+  (if (.ok | type) == "boolean" then .ok
+   elif (.all_passed | type) == "boolean" then .all_passed
+   elif ($err | type) == "number" then
+     ($err == 0 and ((.exit_code | type) != "number" or .exit_code == 0) and .verdict != "FAIL")
+   else null end) as $ok |
+  {
+    verdict: (if .verdict != null then .verdict
+              elif ($ok | type) == "boolean" then (if $ok then "PASS" else "FAIL" end)
+              else null end),
+    ok: $ok,
+    status,
+    elapsed_ms: (if .elapsed_ms != null then .elapsed_ms
+                 elif (.total_us | type) == "number" then (.total_us / 1000)
+                 else null end),
+    coverage,
+    truncated: (if .truncated != null then .truncated
+                elif (.total_hazards | type) == "number" and (.shown_findings | type) == "number" then
+                  (.shown_findings < .total_hazards)
+                else null end),
+    error_count: $err
+  }
+end
 "#
 
 // Grouped audits have no per-viewport instance counts. Count each group once per viewport.

@@ -26,6 +26,60 @@ test "inspect: built-in filters match the advertised names and results" {
     assert results(PIN, r#"{"version":"1","pin_warning":""}"#)?.contains("\"aligned\":null")
 }
 
+test "inspect: blood-receipt recognizes all Blood tool JSON receipts" {
+    let cases: [(str, str); 19] = [
+        (r#"{}"#,
+         r#"{"verdict":null,"ok":null,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":null}"#),
+        (r#"{"verdict":"PARTIAL_OR_UNPROVEN","status":"ALREADY_BUILT","elapsed_ms":12,"coverage":{"scanned":4}}"#,
+         r#"{"verdict":"PARTIAL_OR_UNPROVEN","ok":null,"status":"ALREADY_BUILT","elapsed_ms":12,"coverage":{"scanned":4},"truncated":null,"error_count":null}"#),
+        (r#"{"schema_version":"bsynth.scan.v1","elapsed_ms":8.5,"total_hazards":0,"shown_findings":0,"coverage":{"scanned":33},"findings":[]}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":8.5,"coverage":{"scanned":33},"truncated":false,"error_count":0}"#),
+        (r#"{"schema_version":"bsynth.scan.v1","elapsed_ms":12,"total_hazards":3,"shown_findings":1,"findings":[{"hazard":"LOCK_FILE_RACE"}]}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":12,"coverage":null,"truncated":true,"error_count":3}"#),
+        (r#"{"schema_version":"bsynth.pr_check.v1","status":"PASS","elapsed_ms":42,"total_hazards":0,"shown_findings":0,"findings":[]}"#,
+         r#"{"verdict":"PASS","ok":true,"status":"PASS","elapsed_ms":42,"coverage":null,"truncated":false,"error_count":0}"#),
+        (r#"{"schema_version":"bsynth.pr_check.v1","status":"FAIL","elapsed_ms":42,"total_hazards":2,"shown_findings":2,"findings":[{},{}]}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":"FAIL","elapsed_ms":42,"coverage":null,"truncated":false,"error_count":2}"#),
+        (r#"{"findings":[],"active_total":0,"total":0,"counts":{"new":0,"pre_existing":0,"unchanged":0,"suppressed":2},"elapsed_ms":15,"coverage":{"scanned":39},"truncated":false}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":15,"coverage":{"scanned":39},"truncated":false,"error_count":0}"#),
+        (r#"{"findings":[],"active_total":4,"total":4,"counts":{"new":3,"pre_existing":1,"unchanged":0,"suppressed":0},"elapsed_ms":19,"truncated":true}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":19,"coverage":null,"truncated":true,"error_count":4}"#),
+        (r#"{"counts":{"new":1,"pre_existing":2,"unchanged":0,"suppressed":5}}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":3}"#),
+        (r#"{"findings":[{"rule":"BLOOD_HOST"}]}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":1}"#),
+        (r#"{"executed":53,"passed":53,"failed":0,"refused":0,"ok":true,"exit_code":0}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"executed":53,"passed":51,"failed":2,"refused":0,"ok":false,"exit_code":1}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":2}"#),
+        (r#"{"executed":0,"passed":0,"failed":0,"refused":1,"ok":false,"exit_code":2}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":1}"#),
+        (r#"{"schema":"btest.ledger.v1","total_us":25000,"tests_passed":12,"tests_failed":0,"tests_errors":0,"tests_skipped":1}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":25,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"schema":"btest.ledger.v1","total_us":12500,"tests_passed":9,"tests_failed":1,"tests_errors":2,"tests_skipped":0}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":12.5,"coverage":null,"truncated":null,"error_count":3}"#),
+        (r#"{"tests":{"pass":10,"fail":0,"error":0,"skip":2},"elapsed_ms":80}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":80,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"tests":{"pass":7,"fail":1,"error":2,"skip":0}}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":3}"#),
+        (r#"{"all_passed":true,"passed":42,"total":42,"failed":0}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"all_passed":false,"passed":8,"total":10}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":2}"#),
+    ]
+    for (input, want) in cases {
+        assert results(RECEIPT, input)? == want
+    }
+    assert results(RECEIPT, r#"{"ok":true,"passed":57,"total":57,"failed":[]}"#)? == r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#
+    assert results(RECEIPT, r#"{"ok":false,"passed":55,"total":57,"failed":["a","b"]}"#)? == r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":2}"#
+    assert results(RECEIPT, r#"{"all_passed":true}"#)? == r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#
+    assert results(RECEIPT, r#"{"all_passed":false}"#)? == r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":null}"#
+    assert results(RECEIPT, r#"{"total_hazards":0,"token":"SECRET"}"#)? == r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#
+    for bad in ["null", "42", "true", "\"SECRET\"", "[\"SECRET\"]"] {
+        assert results(RECEIPT, bad)? == "! expected a receipt object"
+    }
+}
+
 test "inspect: agent modes refuse edits and unexpected options" {
     for args in ["--recipe timings -i", "--recipe timings --recipe hub-version", "--list-recipes file", "--require .x --yaml --toml", "--require .x -f bad", "--schema --compact --compact"] {
         assert !refusal(args.split(" ")).is_empty()

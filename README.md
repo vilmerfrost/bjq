@@ -110,7 +110,7 @@ Use `-s` to collect multiple inputs into one array. Recipe output escapes termin
 |---|---|
 | `mcp-servers` | Lists name, command and string arguments from `mcpServers`, `mcp_servers` or `servers`. Omits environment fields. Arguments are visible, so keep secrets out of them. |
 | `timings` | Accepts a seconds map, a `units` or `timings` map, or `modules` rows with `module` and `seconds`. Returns count, total seconds, nearest-rank p95 and all tests slowest first. Empty tables have a null p95. |
-| `blood-receipt` | Shows verdict, ok, status, elapsed_ms, coverage, truncated and error_count. Counts an errors array if needed. Missing fields are null. |
+| `blood-receipt` | Shows verdict, ok, status, elapsed_ms, coverage, truncated and error_count. Recognizes standard Blood receipts, `bsynth` (`total_hazards`), `blint` (`active_total`/`counts`/`findings`), `blood test` (`passed`/`failed`/`executed`/`refused`), `btest` (`tests_failed`/`tests_errors` or `tests.fail`/`tests.error`, `total_us`) and torture JSON (`all_passed`, `passed`/`total`). Missing fields are null; non-objects exit 5. |
 | `viewport-findings` | Counts bview bugs or findings by viewport and severity. With only grouped bugs, counts groups once per listed viewport. |
 | `hub-version` | Shows hub_version, tool_count and unhealthy tool names from `bloodtools versions --json`. |
 | `pin-status` | Reads a pin, a doctor report or a pair. Compares versions with or without a leading v. A warning means misalignment. With one version and no warning, aligned is null. |
@@ -256,7 +256,7 @@ machine. Either `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` turns it
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (53 tests), then `./bjq torture-check --all` (57 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (54 tests), then `./bjq torture-check --all` (57 checks). See [AGENTS.md](AGENTS.md).
 The suite skips the bloodtools `jq` shim when looking for a reference jq on `PATH`.
 
 ## Credits

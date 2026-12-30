@@ -72,12 +72,54 @@ fn recipe_case(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Process } fails 
         let table = c.bjq(["-nc", "{modules:[range(1;21) | {module:tostring,seconds:.}]}"], "")?
         let result = c.bjq(["--recipe", name.clone()], table.out)?
         c.gives(["-c", "[.count,.total,.p95,.slowest[0].seconds]"], result.out, "[20,210,19,20]\n")?
+    } else if name == "blood-receipt" {
+        blood_receipt_cases(mut c)?
     } else if name == "viewport-findings" {
         c.gives(["--recipe", name.clone()], r#"{"grouped_bugs":[{"viewports":["xs"],"severity":"high","count":3}]}"#, "[{\"viewport\":\"xs\",\"severity\":\"high\",\"count\":1}]\n")?
     } else if name == "pin-status" {
         let result = c.bjq(["--recipe", name.clone(), "-s"], "{\"version\":\"v1\"}\n{\"version\":\"2\",\"pin_warning\":\"\"}")?
         c.gives(["-c", ".aligned"], result.out, "false\n")?
     }
+}
+
+fn blood_receipt_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["--recipe", "blood-receipt"]
+    let cases: [(str, str); 12] = [
+        (r#"{"schema_version":"bsynth.scan.v1","elapsed_ms":8.5,"total_hazards":0,"shown_findings":0,"coverage":{"scanned":33},"findings":[]}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":8.5,"coverage":{"scanned":33},"truncated":false,"error_count":0}"#),
+        (r#"{"schema_version":"bsynth.pr_check.v1","status":"FAIL","elapsed_ms":14,"total_hazards":2,"shown_findings":1,"findings":[{"hazard":"LOCK_FILE_RACE"}]}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":"FAIL","elapsed_ms":14,"coverage":null,"truncated":true,"error_count":2}"#),
+        (r#"{"findings":[],"active_total":0,"total":0,"counts":{"new":0,"pre_existing":0,"unchanged":0,"suppressed":1},"elapsed_ms":12,"coverage":{"scanned":39},"truncated":false}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":12,"coverage":{"scanned":39},"truncated":false,"error_count":0}"#),
+        (r#"{"findings":[],"active_total":3,"total":3,"counts":{"new":2,"pre_existing":1,"unchanged":0,"suppressed":0},"elapsed_ms":20,"truncated":true}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":20,"coverage":null,"truncated":true,"error_count":3}"#),
+        (r#"{"findings":[{"rule":"BLOOD_HOST"}]}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":1}"#),
+        (r#"{"executed":54,"passed":54,"failed":0,"refused":0,"ok":true,"exit_code":0}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"executed":54,"passed":52,"failed":2,"refused":0,"ok":false,"exit_code":1}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":2}"#),
+        (r#"{"schema":"btest.ledger.v1","total_us":25000,"tests_passed":10,"tests_failed":1,"tests_errors":1,"tests_skipped":0}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":25,"coverage":null,"truncated":null,"error_count":2}"#),
+        (r#"{"tests":{"pass":8,"fail":1,"error":2,"skip":0},"elapsed_ms":40}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":40,"coverage":null,"truncated":null,"error_count":3}"#),
+        (r#"{"all_passed":true,"passed":42,"total":42,"failed":0}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#),
+        (r#"{"all_passed":false,"passed":40,"total":42}"#,
+         r#"{"verdict":"FAIL","ok":false,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":2}"#),
+        (r#"{"ok":true,"passed":57,"total":57,"failed":[],"secret":"SECRET"}"#,
+         r#"{"verdict":"PASS","ok":true,"status":null,"elapsed_ms":null,"coverage":null,"truncated":null,"error_count":0}"#),
+    ]
+    for (input, want) in cases {
+        c.gives(args, input, "$want\n")?
+    }
+    for bad in ["null", "123", "false", "\"SECRET\"", "[\"SECRET\"]"] {
+        let r = c.bjq(args, bad)?
+        c.expect(r.code == 5 && r.out == "" && r.err.contains("expected a receipt object") && !r.err.contains("SECRET"), "non-object $bad gave ${r.code} ${r.out}${r.err}")
+    }
+    c.put(".env", "{\"total_hazards\":0,\"token\":\"SECRET\"}\n")?
+    let fenced = c.bjq(["--recipe", "blood-receipt", ".env"], "")?
+    c.expect(fenced.code == 3 && fenced.out == "" && fenced.err.contains("off limits") && !fenced.err.contains("SECRET"), "fenced receipt leaked or passed")
 }
 
 fn pipe_cases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {

@@ -68,7 +68,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test  # 0 findings, 53/53
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test  # 0 findings, 54/54
 blood build --release -o ./bjq && ./bjq torture-check --all       # 57/57
 # Linux release build for the 4096 KiB streaming check
 blood build --release --opt s --lto full -o ./bjq && ./bjq torture-check --all
