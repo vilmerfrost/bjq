@@ -1,7 +1,7 @@
 # bjq 1.3.0
 
 `jq` for JSON, JSONL, TOML and YAML that also diffs, projects MCP responses in memory, edits files in place and shows their
-shape in a few tokens. Made for coding agents. One binary in pure Blood `0.0.28` for macOS (arm64) and Linux (x86_64).
+shape in a few tokens. Made for coding agents. One binary in pure Blood `0.0.30` for macOS (arm64) and Linux (x86_64).
 
 ```sh
 bjq -r '.jobs | keys[]' ci.yml                     # the jq language on YAML and TOML too
@@ -19,7 +19,7 @@ bjq --project blood-receipt mcp-response.json      # zero-temp-file MCP unwrap a
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) `0.0.28` and `clang` (on Linux also `lld`).
+Needs [Blood](https://github.com/anomalyco/blood) `0.0.30` and `clang` (on Linux also `lld`).
 
 ```sh
 git clone https://github.com/vilmerfrost/bjq && cd bjq

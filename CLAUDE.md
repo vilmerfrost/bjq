@@ -12,7 +12,7 @@
    Keep `--diff --key`/`--ignore`/`--handle`/`--unwrap-mcp`/`-` read-only and fail-closed on malformed JSON or key errors.
    Keep `--project`, `bjq mcp`, and `--unwrap-mcp` strictly in-memory with zero temporary files.
 4. **Doubt is a refusal.** An edit that does not read back as the wanted value is not written.
-5. Blood `0.0.28` with `bsafe` and `btelemetry` pinned at `0.4.0`. Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`59/59`),
+5. Blood `0.0.30` with `bsafe` and `btelemetry` pinned at `0.4.0`. Run `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`59/59`),
    a release build (`--opt s --lto full` on Linux), `./bjq torture-check --all` (`61/61`), then
    `bsynth scan --repo . --json`, `blint check --repo . --pack blood`, and `blint check --repo . --pack docs`. No findings. On macOS and on Linux.
 6. [README.md](README.md) and the help text change with the behavior, in the same commit.

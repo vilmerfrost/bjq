@@ -62,7 +62,7 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - An error never quotes a fenced file. Every way to open a file goes through `access.blood`. Refuse Git hooks and multiple
   hard links. Hold the folder lock from before reading the edit target until after the rename.
 - Telemetry labels are constants, never a word from outside.
-- Use Blood `0.0.28` with `bsafe` and `btelemetry` `0.4.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
+- Use Blood `0.0.30` with `bsafe` and `btelemetry` `0.4.0` pinned by commit. After changing a revision, run `blood pkg update` and review the lockfile.
 - Keep strict numeric tokens and exact decimal comparison local to file comparison. Query filters retain jq grammar. Preserve `-i --diff` and `--dry-run --diff` as unified previews.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md and the help text change with the behavior, in the same commit.

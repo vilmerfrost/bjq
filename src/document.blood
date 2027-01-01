@@ -36,7 +36,7 @@ fn Heap.from_toml(mut h: Heap, v: toml.Value) -> Val {
 
 /// Every document of the text.
 pub fn Heap.read_yaml(mut h: Heap, text: [u8]) -> Vec<Val> fails { BadText } {
-    let doc = try { yaml.parse_all_bytes(text)? } catch { yaml.Error { line, msg, .. } => fail BadText { why: msg, line } }
+    let doc = try { yaml.Doc.parse(text, yaml.Options { documents: .Stream })? } catch { yaml.Error { line, msg, .. } => fail BadText { why: msg, line } }
     let out: Vec<Val> = []
     for i in 0..doc.doc_count() {
         let left = EXPANSIONS
@@ -77,11 +77,12 @@ fn Heap.from_yaml_map(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId, depth: u32, m
         let .Some(value) = doc.next_child(at, key) else { break }
         let v = h.from_yaml(doc, value, depth + 1, mut left)?
         let plain = doc.kind(key) is .Scalar
-        if plain && doc.scalar_style(key) is .Plain && std.bytes.eq(doc.as_bytes(key), "<<") {
+        let key_bytes = doc.as_bytes(key) ?? std.bytes.of_str("")
+        if plain && doc.scalar_style(key) is .Plain && std.bytes.eq(key_bytes, "<<") {
             if v is .Arr { .. } { for x in h.items(v) { merged.push(x) } } else { merged.push(v) }
         } else {
             // Keys are text in JSON, so `8080:` and `true:` become "8080" and "true".
-            let name = if plain { h.str(doc.as_bytes(key)) } else { let x = h.from_yaml(doc, key, depth + 1, mut left)?; h.to_text(x) }
+            let name = if plain { h.str(key_bytes) } else { let x = h.from_yaml(doc, key, depth + 1, mut left)?; h.to_text(x) }
             h.tmp.push(name)
             h.tmp.push(v)
         }
@@ -102,7 +103,7 @@ fn Heap.from_yaml_map(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId, depth: u32, m
 fn Heap.from_yaml_scalar(mut h: Heap, doc: yaml.Doc, at: yaml.NodeId) -> Val {
     if doc.is_null(at) { return .Null }
     if doc.as_bool(at) is .Some(b) { return .Bool { b } }
-    let text = doc.as_bytes(at)
+    let text = doc.as_bytes(at) ?? std.bytes.of_str("")
     // Blood 0.0.28 separates plain integers from floats. Preserve their decimal digits too.
     let number = doc.as_f64(at)
     if number.is_none() {

@@ -225,7 +225,7 @@ fn is_plain(text: str, flow: bool) -> bool {
     }
     if is_digit(s[0]) && (!letters || (n > 4 && s[4] == '-')) { return false }
     match std.text.ascii_lower_str(text) { "yes" | "no" | "on" | "off" | "true" | "false" | "null" => return false, _ => () }
-    let doc = try { yaml.parse(text)? } catch { yaml.Error { .. } => return false }
+    let doc = try { yaml.Doc.parse(text)? } catch { yaml.Error { .. } => return false }
     let .Some(root) = doc.root_id() else { return false }
     doc.kind(root) is .Scalar && !doc.is_null(root) && doc.as_bool(root).is_none() && doc.as_f64(root).is_none() && doc.as_i64(root).is_none()
 }
